@@ -135,8 +135,6 @@ func (s *TcpMuxTransport) Restart() {
 		s.cancel()
 	}
 
-	// for removing timeout logs
-	level := s.logger.Level
 	// Close any open connections in the tunnel channel.
 	if s.controlChannel != nil {
 		s.controlChannel.Close()
@@ -159,7 +157,6 @@ func (s *TcpMuxTransport) Restart() {
 	s.streamCounter = 0
 	s.sessionCounter = 0
 
-	// set the log level again
 	go s.Start()
 }
 

@@ -87,8 +87,6 @@ func (c *TcpTransport) Restart() {
 
 	c.logger.Info("restarting client...")
 
-	// for removing timeout logs
-	level := c.logger.Level
 	if c.cancel != nil {
 		c.cancel()
 	}
@@ -112,7 +110,6 @@ func (c *TcpTransport) Restart() {
 	c.loadConnections = 0
 	c.controlFlow = make(chan struct{}, 100)
 
-	// set the log level again
 	go c.Start()
 }
 

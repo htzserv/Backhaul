@@ -83,8 +83,6 @@ func (s *UdpTransport) Restart() {
 
 	s.logger.Info("restarting server...")
 
-	// for removing timeout logs
-	level := s.logger.Level
 	if s.cancel != nil {
 		s.cancel()
 	}
@@ -109,7 +107,6 @@ func (s *UdpTransport) Restart() {
 	s.activeConnections = map[string]*TunnelUDPConn{}
 	s.activeMu = sync.Mutex{}
 
-	// set the log level again
 	go s.Start()
 }
 
