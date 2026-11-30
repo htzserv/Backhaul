@@ -41,6 +41,8 @@ func TestParallaxAEADRoundtripAndClose(t *testing.T) {
 	}
 	defer ln.Close()
 
+	payload := bytes.Repeat([]byte("backhaul-parallax-aead-ok!"), 64)
+
 	srvErrCh := make(chan error, 1)
 	go func() {
 		sConn, err := ln.AcceptKCP()
@@ -50,13 +52,15 @@ func TestParallaxAEADRoundtripAndClose(t *testing.T) {
 		}
 		defer sConn.Close()
 		TuneKCPSession(sConn, params.KCP)
-		buf := make([]byte, 4096)
-		n, err := sConn.Read(buf)
-		if err != nil {
+		// KCP runs in stream mode: one Read may return only part of the payload
+		// (it is larger than a single KCP segment), so read it fully before echoing.
+		_ = sConn.SetReadDeadline(time.Now().Add(8 * time.Second))
+		buf := make([]byte, len(payload))
+		if _, err := io.ReadFull(sConn, buf); err != nil {
 			srvErrCh <- err
 			return
 		}
-		_, err = sConn.Write(buf[:n])
+		_, err = sConn.Write(buf)
 		srvErrCh <- err
 	}()
 
@@ -66,7 +70,6 @@ func TestParallaxAEADRoundtripAndClose(t *testing.T) {
 	}
 	defer cliConn.Close()
 
-	payload := bytes.Repeat([]byte("backhaul-parallax-aead-ok!"), 64)
 	if _, err := cliConn.Write(payload); err != nil {
 		t.Fatalf("client write failed: %v", err)
 	}
