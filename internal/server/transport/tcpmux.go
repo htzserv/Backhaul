@@ -292,7 +292,6 @@ func (s *TcpMuxTransport) tunnelListener() {
 	if err != nil {
 		s.logger.Errorf("failed to start listener on %s: %v", s.config.BindAddr, err)
 		return
-		return
 	}
 
 	defer listener.Close()
@@ -484,7 +483,6 @@ func (s *TcpMuxTransport) localListener(localAddr string, remoteAddr string) {
 	listener, err := net.Listen("tcp", localAddr)
 	if err != nil {
 		s.logger.Errorf("failed to start listener on %s: %v", localAddr, err)
-		return
 		return
 	}
 

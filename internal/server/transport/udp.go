@@ -115,7 +115,6 @@ func (s *UdpTransport) channelHandshake() {
 	if err != nil {
 		s.logger.Errorf("failed to start listener on %s: %v", s.config.BindAddr, err)
 		return
-		return
 	}
 
 	s.logger.Infof("server started successfully, listening on address: %s", listener.Addr().String())
