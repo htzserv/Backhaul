@@ -41,6 +41,8 @@ type ServerConfig struct {
 	MaxStreamBuffer  int           `toml:"mux_streambuffer"`
 	Sniffer          bool          `toml:"sniffer"`
 	WebPort          int           `toml:"web_port"`
+	WebBind          string        `toml:"web_bind"`
+	WebToken         string        `toml:"web_token"`
 	SnifferLog       string        `toml:"sniffer_log"`
 	TLSCertFile      string        `toml:"tls_cert"`
 	TLSKeyFile       string        `toml:"tls_key"`
@@ -117,6 +119,8 @@ type ClientConfig struct {
 	MaxStreamBuffer  int           `toml:"mux_streambuffer"`
 	Sniffer          bool          `toml:"sniffer"`
 	WebPort          int           `toml:"web_port"`
+	WebBind          string        `toml:"web_bind"`
+	WebToken         string        `toml:"web_token"`
 	SnifferLog       string        `toml:"sniffer_log"`
 	DialTimeout      int           `toml:"dial_timeout"`
 	AggressivePool   bool          `toml:"aggressive_pool"`

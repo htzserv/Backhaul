@@ -2,17 +2,21 @@ package web
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
 	"embed"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"html/template"
+	stdnet "net"
 	"net/http"
 	"os"
 	"runtime"
 	"sort"
 	"strings"
-	"sync/atomic"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/shirou/gopsutil/v4/cpu"
@@ -37,6 +41,83 @@ type Usage struct {
 	statusMu     sync.RWMutex
 	tunnelStatus *string
 	startedAt    time.Time
+	saveMu       sync.Mutex // serializes saveUsageData runs
+	statsMu      sync.Mutex // guards the stats cache below
+	cachedStats  *SystemStats
+	cachedAt     time.Time
+}
+
+const statsCacheTTL = 3 * time.Second
+
+// Web interface access settings (set once from the config via Configure).
+var (
+	accessMu    sync.RWMutex
+	accessBind  string
+	accessToken string
+)
+
+// Configure sets the optional bind host (e.g. "127.0.0.1") and the optional
+// access token for the web interface. Empty values keep the defaults
+// (listen on all interfaces, no authentication).
+func Configure(bindHost, token string) {
+	accessMu.Lock()
+	accessBind = strings.TrimSpace(bindHost)
+	accessToken = token
+	accessMu.Unlock()
+}
+
+func accessSettings() (string, string) {
+	accessMu.RLock()
+	defer accessMu.RUnlock()
+	return accessBind, accessToken
+}
+
+const authCookie = "bh_token"
+
+func tokenHash(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
+}
+
+// withAuth protects the handler with the given token. The token may be sent as
+// "Authorization: Bearer <token>", "X-Token: <token>", "?token=<token>" or via
+// the cookie that is set after a successful "?token=" visit (used by the page).
+func withAuth(token string, next http.Handler) http.Handler {
+	if token == "" {
+		return next
+	}
+	want := []byte(token)
+	wantCookie := []byte(tokenHash(token))
+	eq := func(got string, want []byte) bool {
+		return got != "" && subtle.ConstantTimeCompare([]byte(got), want) == 1
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if q := r.URL.Query().Get("token"); eq(q, want) {
+			http.SetCookie(w, &http.Cookie{
+				Name:     authCookie,
+				Value:    tokenHash(token),
+				Path:     "/",
+				HttpOnly: true,
+				SameSite: http.SameSiteStrictMode,
+			})
+			next.ServeHTTP(w, r)
+			return
+		}
+		if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") && eq(strings.TrimSpace(h[7:]), want) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if eq(r.Header.Get("X-Token"), want) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if c, err := r.Cookie(authCookie); err == nil && eq(c.Value, wantCookie) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		w.Header().Set("WWW-Authenticate", `Bearer realm="backhaul"`)
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	})
 }
 
 type PortUsage struct {
@@ -81,13 +162,34 @@ func (m *Usage) Monitor() {
 	if m.sniffer {
 		mux.HandleFunc("/data", m.handleData) // New route for JSON data
 	}
+	bindHost, token := accessSettings()
+	addr := m.listenAddr
+	if bindHost != "" {
+		if _, port, err := stdnet.SplitHostPort(addr); err == nil {
+			addr = stdnet.JoinHostPort(bindHost, port)
+		}
+	}
+	if token == "" && bindHost == "" {
+		m.logger.Warn("web interface is reachable from all interfaces without a token; set web_token and/or web_bind to restrict access")
+	}
 	m.server = &http.Server{
-		Addr:    m.listenAddr,
-		Handler: mux,
+		Addr:              addr,
+		Handler:           withAuth(token, mux),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	// Load the previously persisted total so the counter survives restarts
+	if m.sniffer {
+		m.loadInitialTotal()
 	}
 
 	go func() {
 		<-m.shutdownCtx.Done()
+
+		// Persist any usage that has not been saved yet
+		if m.sniffer {
+			m.saveUsageData()
+		}
 
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
@@ -101,13 +203,13 @@ func (m *Usage) Monitor() {
 	// start save data
 	if m.sniffer {
 		go func() {
-			ticker := time.NewTicker(15 * time.Second) // every 5 seconds
+			ticker := time.NewTicker(15 * time.Second) // every 15 seconds
 			defer ticker.Stop()
 
 			for {
 				select {
 				case <-ticker.C:
-					go m.saveUsageData()
+					m.saveUsageData()
 				case <-m.shutdownCtx.Done():
 					return
 				}
@@ -115,7 +217,7 @@ func (m *Usage) Monitor() {
 		}()
 	}
 	// Start the server
-	m.logger.Info("sniffer service listening on port: ", m.listenAddr)
+	m.logger.Info("sniffer service listening on: ", addr)
 	if err := m.server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		m.logger.Errorf("sniffer server error: %v", err)
 	}
@@ -124,17 +226,26 @@ func (m *Usage) Monitor() {
 //go:embed index.html
 var indexHTML embed.FS
 
+var (
+	indexTmplOnce sync.Once
+	indexTmpl     *template.Template
+	indexTmplErr  error
+)
+
 func (m *Usage) handleIndex(w http.ResponseWriter, r *http.Request) {
 	usageData := m.getUsageFromFile()
 	readableData := m.usageDataWithReadableUsage(usageData)
 
-	tmpl, err := template.ParseFS(indexHTML, "index.html")
-	if err != nil {
-		m.logger.Errorf("error parsing template: %v", err)
+	indexTmplOnce.Do(func() {
+		indexTmpl, indexTmplErr = template.ParseFS(indexHTML, "index.html")
+	})
+	if indexTmplErr != nil {
+		m.logger.Errorf("error parsing template: %v", indexTmplErr)
+		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
 
-	err = tmpl.Execute(w, readableData)
+	err := indexTmpl.Execute(w, readableData)
 	if err != nil {
 		m.logger.Errorf("error executing template: %v", err)
 	}
@@ -154,6 +265,7 @@ func (m *Usage) statsHandler(w http.ResponseWriter, r *http.Request) {
 	stats, err := m.getSystemStats()
 	if err != nil {
 		m.logger.Error("Error fetching system stats:", err)
+		http.Error(w, "failed to collect system stats", http.StatusInternalServerError)
 		return
 	}
 
@@ -164,6 +276,13 @@ func (m *Usage) statsHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func (m *Usage) AddOrUpdatePort(port int, usage uint64) {
+	// Keep the live total up to date (no need to wait for the periodic save)
+	m.totalTraffic.Add(usage)
+	m.addToStore(port, usage)
+}
+
+// addToStore adds usage to the in-memory per-port store.
+func (m *Usage) addToStore(port int, usage uint64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -180,17 +299,34 @@ func (m *Usage) AddOrUpdatePort(port int, usage uint64) {
 	}
 }
 
+// loadInitialTotal seeds the total counter with the usage persisted on disk.
+func (m *Usage) loadInitialTotal() {
+	var sum uint64
+	for _, u := range m.getUsageFromFile() {
+		sum += u.Usage
+	}
+	m.totalTraffic.Add(sum)
+}
+
 func (m *Usage) saveUsageData() {
+	// Never run two saves at the same time (they read-modify-write the same file)
+	m.saveMu.Lock()
+	defer m.saveMu.Unlock()
+
 	// Step 1: Load existing usage data from the JSON file
 	var existingUsageData []PortUsage
 	file, err := os.Open(m.snifferLog)
 	if err == nil {
-		// If the file exists, decode the JSON data into existingUsageData
-		defer file.Close()
-		err = json.NewDecoder(file).Decode(&existingUsageData)
-		if err != nil {
-			m.logger.Errorf("error decoding JSON data: %v", err)
-			return
+		decErr := json.NewDecoder(file).Decode(&existingUsageData)
+		file.Close()
+		if decErr != nil {
+			// Keep a copy of the unreadable file and start fresh instead of failing forever
+			m.logger.Errorf("error decoding JSON data (moving corrupt file aside): %v", decErr)
+			if rerr := os.Rename(m.snifferLog, m.snifferLog+".corrupt"); rerr != nil {
+				m.logger.Errorf("error moving corrupt usage file: %v", rerr)
+				return
+			}
+			existingUsageData = nil
 		}
 	} else if !os.IsNotExist(err) {
 		// Log any error except file not existing
@@ -200,47 +336,56 @@ func (m *Usage) saveUsageData() {
 
 	// Step 2: Get current usage data from sync.Map
 	currentUsageData := m.collectUsageDataFromSyncMap()
+	if len(currentUsageData) == 0 {
+		return // nothing new to persist
+	}
+
+	// If anything below fails, put the collected usage back so it is not lost
+	restore := func() {
+		for _, u := range currentUsageData {
+			m.addToStore(u.Port, u.Usage)
+		}
+	}
 
 	// Step 3: Merge the existing and current usage data into a map to avoid duplicates
 	usageMap := make(map[int]PortUsage)
-
-	// Add existing usage data to the map
 	for _, usage := range existingUsageData {
 		usageMap[usage.Port] = usage
 	}
-
-	// Append or update current usage data in the map
 	for _, usage := range currentUsageData {
 		if existing, exists := usageMap[usage.Port]; exists {
-			// Update existing port usage
 			existing.Usage += usage.Usage
 			usageMap[usage.Port] = existing
 		} else {
-			// Add new port usage
 			usageMap[usage.Port] = usage
 		}
 	}
 
-	m.totalTraffic = 0
-
 	// Step 4: Convert the map back to a slice
-	var mergedUsageData []PortUsage
+	mergedUsageData := make([]PortUsage, 0, len(usageMap))
 	for _, usage := range usageMap {
 		mergedUsageData = append(mergedUsageData, usage)
-		m.totalTraffic.Add(usage).Usage
 	}
 
 	// Step 5: Convert merged data to JSON
 	data, err := json.MarshalIndent(mergedUsageData, "", "  ")
 	if err != nil {
 		m.logger.Errorf("error marshalling usage data: %v", err)
+		restore()
 		return
 	}
 
-	// Step 6: Write JSON data to file
-	err = os.WriteFile(m.snifferLog, data, 0644)
-	if err != nil {
+	// Step 6: Write atomically (temp file + rename) so readers never see a partial file
+	tmp := m.snifferLog + ".tmp"
+	if err := os.WriteFile(tmp, data, 0644); err != nil {
 		m.logger.Errorf("error writing usage data to file: %v", err)
+		restore()
+		return
+	}
+	if err := os.Rename(tmp, m.snifferLog); err != nil {
+		m.logger.Errorf("error replacing usage data file: %v", err)
+		_ = os.Remove(tmp)
+		restore()
 	}
 }
 
@@ -351,7 +496,29 @@ func (m *Usage) convertBytesToReadable(bytes uint64) string {
 	}
 }
 
+// getSystemStats returns the system stats, cached for a few seconds so that
+// frequent polling does not cause repeated 1s sampling and heavy syscalls.
 func (m *Usage) getSystemStats() (*SystemStats, error) {
+	m.statsMu.Lock()
+	defer m.statsMu.Unlock()
+
+	if m.cachedStats == nil || time.Since(m.cachedAt) >= statsCacheTTL {
+		stats, err := m.collectSystemStats()
+		if err != nil {
+			return nil, err
+		}
+		m.cachedStats = stats
+		m.cachedAt = time.Now()
+	}
+
+	cp := *m.cachedStats
+	// These two are cheap and should always be fresh
+	cp.TunnelStatus = m.GetStatus()
+	cp.BackhaulTraffic = m.convertBytesToReadable(m.totalTraffic.Load())
+	return &cp, nil
+}
+
+func (m *Usage) collectSystemStats() (*SystemStats, error) {
 
 	// Get initial network stats
 	initialStats, err := m.getNetworkStats()
@@ -372,6 +539,9 @@ func (m *Usage) getSystemStats() (*SystemStats, error) {
 	cpuPercent, err := cpu.Percent(0, false)
 	if err != nil {
 		return nil, err
+	}
+	if len(cpuPercent) == 0 {
+		return nil, fmt.Errorf("no CPU usage data available")
 	}
 
 	// Get RAM usage
@@ -397,11 +567,14 @@ func (m *Usage) getSystemStats() (*SystemStats, error) {
 	if err != nil {
 		return nil, err
 	}
+	if len(netStats) == 0 {
+		return nil, fmt.Errorf("no network IO counters found")
+	}
 
 	// Get all active network connections (TCP, UDP, etc.)
-	connections, err := net.Connections("all")
-	if err != nil {
-		return nil, err
+	connectionsCount := "N/A"
+	if connections, err := net.Connections("all"); err == nil {
+		connectionsCount = fmt.Sprintf("%d", len(connections))
 	}
 
 	// Calculate upload and download speeds
@@ -419,7 +592,7 @@ func (m *Usage) getSystemStats() (*SystemStats, error) {
 		UploadSpeed:     m.formatSpeed(uploadSpeed),
 		BackhaulTraffic: m.convertBytesToReadable(m.totalTraffic.Load()),
 		Sniffer:         map[bool]string{true: "Running", false: "Not running"}[m.sniffer],
-		AllConnections:  fmt.Sprintf("%d", len(connections)),
+		AllConnections:  connectionsCount,
 	}
 
 	return stats, nil

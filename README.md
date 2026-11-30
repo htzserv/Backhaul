@@ -98,6 +98,8 @@ To start using the solution, you'll need to configure both server and client com
     mux_streambuffer = 65536      # 256 KB. The maximum buffer size per individual stream within a connection. (optional)
     sniffer = false               # Enable or disable network sniffing for monitoring data. (optional, default false)
     web_port = 2060               # Port number for the web interface or monitoring interface. (optional, set to 0 to disable).
+    web_bind = ""                 # Address the web interface listens on, e.g. "127.0.0.1" for local only. (optional, default: all interfaces)
+    web_token = ""                # If set, the web interface requires this token (Authorization: Bearer, X-Token header, or ?token= in the URL). (optional)
     sniffer_log ="/root/log.json" # Filename used to store network traffic and usage data logs. (optional, default backhaul.json)
     tls_cert = "/root/server.crt" # Path to the TLS certificate file for wss/wssmux. (mandatory).
     tls_key = "/root/server.key"  # Path to the TLS private key file for wss/wssmux. (mandatory).
@@ -148,6 +150,8 @@ To start using the solution, you'll need to configure both server and client com
    mux_streambuffer = 65536      # 256 KB. The maximum buffer size per individual stream within a connection. (optional)
    sniffer = false               # Enable or disable network sniffing for monitoring data. (optional, default false)
    web_port = 2060               # Port number for the web interface or monitoring interface. (optional, set to 0 to disable).
+   web_bind = ""                 # Address the web interface listens on, e.g. "127.0.0.1" for local only. (optional, default: all interfaces)
+   web_token = ""                # If set, the web interface requires this token (Authorization: Bearer, X-Token header, or ?token= in the URL). (optional)
    sniffer_log ="/root/log.json" # Filename used to store network traffic and usage data logs. (optional, default backhaul.json)
    log_level = "info"            # Log level ("panic", "fatal", "error", "warn", "info", "debug", "trace", optional, default: "info").
    skip_optz = true              # Skip optimizations performed by Backhaul (default: false)

@@ -9,6 +9,7 @@ import (
 	"github.com/musix/backhaul/internal/server"
 	"github.com/musix/backhaul/internal/utils"
 	"github.com/musix/backhaul/internal/utils/handlers"
+	"github.com/musix/backhaul/internal/web"
 
 	"github.com/BurntSushi/toml"
 )
@@ -54,6 +55,7 @@ func Run(configPath string, ctx context.Context) {
 			ApplyTCPTuning()
 		}
 		handlers.SetGlobalRateLimitMbps(cfg.Server.RateLimitMbps)
+		web.Configure(cfg.Server.WebBind, cfg.Server.WebToken)
 
 		srv := server.NewServer(&cfg.Server, ctx)
 		go srv.Start()
@@ -67,6 +69,7 @@ func Run(configPath string, ctx context.Context) {
 			ApplyTCPTuning()
 		}
 		handlers.SetGlobalRateLimitMbps(cfg.Client.RateLimitMbps)
+		web.Configure(cfg.Client.WebBind, cfg.Client.WebToken)
 
 		clnt := client.NewClient(&cfg.Client, ctx)
 		go clnt.Start()
