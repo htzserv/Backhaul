@@ -19,8 +19,6 @@ const (
 	XHTTPS      TransportType = "xhttps"
 	XHTTPMUX    TransportType = "xhttpmux"
 	XHTTPSMUX   TransportType = "xhttpsmux"
-	PARALLAX    TransportType = "parallax"
-	PARALLAXMUX TransportType = "parallaxmux"
 	FAILOVER    TransportType = "failover"
 )
 
@@ -83,11 +81,6 @@ type ServerConfig struct {
 	XHTTPMode   string `toml:"xhttp_mode"`
 	TLSFragment bool   `toml:"tls_fragment"`
 
-	// Parallax (Multi-Lane TCP + KCP/FEC + AEAD)
-	ParallaxLanes     int `toml:"parallax_lanes"`
-	ParallaxWarmupMin int `toml:"parallax_warmup_min"`
-	ParallaxWarmupMax int `toml:"parallax_warmup_max"`
-	ParallaxStallSec  int `toml:"parallax_stall_sec"`
 
 	// Multi-Transport Failover
 	FailoverTransports []string `toml:"failover_transports"`
@@ -159,11 +152,6 @@ type ClientConfig struct {
 	XHTTPMode   string `toml:"xhttp_mode"`
 	TLSFragment bool   `toml:"tls_fragment"`
 
-	// Parallax (Multi-Lane TCP + KCP/FEC + AEAD)
-	ParallaxLanes     int `toml:"parallax_lanes"`
-	ParallaxWarmupMin int `toml:"parallax_warmup_min"`
-	ParallaxWarmupMax int `toml:"parallax_warmup_max"`
-	ParallaxStallSec  int `toml:"parallax_stall_sec"`
 
 	// Multi-Transport Failover
 	FailoverTransports []string `toml:"failover_transports"`

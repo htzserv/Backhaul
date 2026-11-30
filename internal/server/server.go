@@ -295,53 +295,6 @@ func (s *Server) Start() {
 		s.setStatusFn(xhttpServer.Status)
 		go xhttpServer.Start()
 
-	case config.PARALLAX, config.PARALLAXMUX:
-		pxCfg := &transport.ParallaxServerConfig{
-			BindAddr:         s.config.BindAddr,
-			Token:            s.config.Token,
-			SnifferLog:       s.config.SnifferLog,
-			Ports:            s.config.Ports,
-			Nodelay:          s.config.Nodelay,
-			Sniffer:          s.config.Sniffer,
-			Mux:              s.config.Transport == config.PARALLAXMUX,
-			KeepAlive:        time.Duration(s.config.Keepalive) * time.Second,
-			Heartbeat:        time.Duration(s.config.Heartbeat) * time.Second,
-			ChannelSize:      s.config.ChannelSize,
-			MuxCon:           s.config.MuxCon,
-			MuxVersion:       s.config.MuxVersion,
-			MaxFrameSize:     s.config.MaxFrameSize,
-			MaxReceiveBuffer: s.config.MaxReceiveBuffer,
-			MaxStreamBuffer:  s.config.MaxStreamBuffer,
-			WebPort:          s.config.WebPort,
-			ProxyProtocol:    s.config.ProxyProtocol,
-			AcceptUDP:        s.config.AcceptUDP,
-			Parallax: network.ParallaxParams{
-				Token:     s.config.Token,
-				Lanes:     s.config.ParallaxLanes,
-				WarmupMin: s.config.ParallaxWarmupMin,
-				WarmupMax: s.config.ParallaxWarmupMax,
-				StallSec:  s.config.ParallaxStallSec,
-				KeepAlive: time.Duration(s.config.Keepalive) * time.Second,
-				NoDelay:   s.config.Nodelay,
-				KCP: network.KCPParams{
-					Mode:        s.config.KCPMode,
-					Key:         s.config.KCPKey,
-					Crypt:       s.config.KCPCrypt,
-					DataShard:   s.config.KCPDataShard,
-					ParityShard: s.config.KCPParityShard,
-					MTU:         s.config.KCPMTU,
-					SndWnd:      s.config.KCPSndWnd,
-					RcvWnd:      s.config.KCPRcvWnd,
-					AckNoDelay:  s.config.KCPAcksNoDelay,
-					SO_RCVBUF:   s.config.SO_RCVBUF,
-					SO_SNDBUF:   s.config.SO_SNDBUF,
-				},
-			},
-		}
-		pxServer := transport.NewParallaxServer(s.ctx, pxCfg, s.logger)
-		s.setStatusFn(pxServer.Status)
-		go pxServer.Start()
-
 	case config.FAILOVER:
 		go s.startFailover()
 

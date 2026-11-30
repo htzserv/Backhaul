@@ -117,6 +117,10 @@ func (s *Server) startFailover() {
 		if tr == "" || tr == config.FAILOVER {
 			continue
 		}
+		if strings.HasPrefix(string(tr), "parallax") {
+			s.logger.Warnf("failover: transport %q was removed in v1.1.0, skipping", trName)
+			continue
+		}
 		childCfg := *s.config
 		childCfg.Transport = tr
 		childCfg.BindAddr = net.JoinHostPort(bindHost, strconv.Itoa(basePort+idx))

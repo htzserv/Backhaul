@@ -18,7 +18,7 @@ import (
 const BufferSize = 16 * 1024
 
 // startGenericUDPListener accepts local UDP packets and relays them over any raw net.Conn pool
-// (used by tcp, tls, kcp, and parallax servers when accept_udp = true).
+// (used by tcp, tls, and kcp servers when accept_udp = true).
 func startGenericUDPListener(
 	ctx context.Context,
 	localAddr string,
