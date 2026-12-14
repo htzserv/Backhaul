@@ -61,14 +61,20 @@ jobs:
             done
             [ "$ok" -eq 1 ] || exit 1
           done
-          - name: Notify MControl Bundle Sync
-        if: env.DISPATCH_TOKEN != ''
+
+      - name: Notify MControl Bundle Sync
         env:
           DISPATCH_TOKEN: ${{ secrets.MCONTROL_DISPATCH_TOKEN }}
           TAG: ${{ steps.build.outputs.version }}
         run: |
+          set -euo pipefail
+          if [ -z "${DISPATCH_TOKEN:-}" ]; then
+            echo "MCONTROL_DISPATCH_TOKEN secret not configured; skipping MControl bundle trigger."
+            exit 0
+          fi
           curl -fsSL -X POST \
             -H "Accept: application/vnd.github+json" \
             -H "Authorization: Bearer ${DISPATCH_TOKEN}" \
             https://api.github.com/repos/htzserv/MControl/dispatches \
             -d "{\"event_type\":\"backhaul-released\",\"client_payload\":{\"version\":\"${TAG}\"}}"
+          echo "Triggered MControl bundle sync for Backhaul ${TAG}."
