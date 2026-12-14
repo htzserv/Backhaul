@@ -159,6 +159,7 @@ func (m *Usage) Monitor() {
 	mux.HandleFunc("/", m.handleIndex) // handle index
 	mux.HandleFunc("/stats", m.statsHandler)
 	mux.HandleFunc("/health", m.handleHealth)
+	mux.HandleFunc("/metrics", m.handleMetrics)
 	if m.sniffer {
 		mux.HandleFunc("/data", m.handleData) // New route for JSON data
 	}
@@ -661,4 +662,25 @@ func (m *Usage) handleHealth(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(resp)
+}
+
+func (m *Usage) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	st := m.GetStatus()
+	connVal := 0
+	if strings.HasPrefix(st, "Connected") {
+		connVal = 1
+	}
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	fmt.Fprintf(w, "# TYPE backhaul_connected gauge
+backhaul_connected %d
+", connVal)
+	fmt.Fprintf(w, "# TYPE backhaul_uptime_seconds gauge
+backhaul_uptime_seconds %d
+", int64(time.Since(m.startedAt).Seconds()))
+	fmt.Fprintf(w, "# TYPE backhaul_traffic_bytes_total counter
+backhaul_traffic_bytes_total %d
+", m.totalTraffic.Load())
+	fmt.Fprintf(w, "# TYPE backhaul_goroutines gauge
+backhaul_goroutines %d
+", runtime.NumGoroutine())
 }

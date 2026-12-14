@@ -55,6 +55,9 @@ func ReceiveBinaryString(conn interface{}) (string, error) {
 
 	// Decode the length of the message from the 2-byte buffer
 	messageLength := binary.BigEndian.Uint16(lenBuf[:2])
+	if messageLength > 4096 {
+		return "", fmt.Errorf("binary string length %d exceeds max allowed (4096)", messageLength)
+	}
 
 	// Create a buffer of the appropriate size to hold the message
 	messageBuf := make([]byte, messageLength)
@@ -124,6 +127,9 @@ func ReceiveBinaryTransportString(conn interface{}) (string, byte, error) {
 
 	// Decode the length of the message from the 2-byte buffer
 	messageLength := binary.BigEndian.Uint16(lenBuf[:2])
+	if messageLength > 4096 {
+		return "", 0, fmt.Errorf("binary transport string length %d exceeds max allowed (4096)", messageLength)
+	}
 
 	// decode the transport
 	transport := lenBuf[2]

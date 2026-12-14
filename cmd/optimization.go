@@ -16,9 +16,8 @@ func ApplyTCPTuning() {
 	logger.Info("Applying TCP optimizations for Linux...")
 
 	bufferSizes := []int{
-		64 * 1024 * 1024,
-		32 * 1024 * 1024,
-		16 * 1024 * 1024,
+		8 * 1024 * 1024,
+		4 * 1024 * 1024,
 	}
 
 	for _, size := range bufferSizes {
@@ -41,10 +40,11 @@ func ApplyTCPTuning() {
 		{"sysctl", "-w", "net.core.somaxconn=65536"},
 		{"sysctl", "-w", "net.ipv4.tcp_max_syn_backlog=20480"},
 		{"sysctl", "-w", "net.ipv4.tcp_window_scaling=1"},
-		{"sysctl", "-w", "net.ipv4.tcp_fastopen=3"},
+		{"sysctl", "-w", "net.ipv4.tcp_fastopen=0"},
+		{"sysctl", "-w", "net.ipv4.tcp_mtu_probing=2"},
 		{"sysctl", "-w", "net.ipv4.tcp_notsent_lowat=32768"},
-		{"sysctl", "-w", "net.core.rmem_default=262144"},
-		{"sysctl", "-w", "net.core.wmem_default=262144"},
+		{"sysctl", "-w", "net.core.rmem_default=131072"},
+		{"sysctl", "-w", "net.core.wmem_default=131072"},
 	}
 
 	for _, c := range commands {

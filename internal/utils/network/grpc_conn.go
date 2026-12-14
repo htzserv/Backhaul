@@ -326,16 +326,16 @@ type GRPCClientConfig struct {
 	MSS             int
 }
 
-func DialGRPC(ctx context.Context, cfg GRPCClientConfig) (net.Conn, error) {
-	dialAddr := cfg.RemoteAddr
-	if cfg.EdgeIP != "" {
-		_, port, err := net.SplitHostPort(cfg.RemoteAddr)
-		if err != nil {
-			return nil, fmt.Errorf("grpc: invalid remote_addr: %w", err)
-		}
-		dialAddr = net.JoinHostPort(PickEdgeIP(cfg.EdgeIP), port)
-	}
+// GRPCClient reuses a single multiplexed HTTP/2 transport across all gRPC tunnel streams.
+type GRPCClient struct {
+	cfg         GRPCClientConfig
+	sni         string
+	authority   string
+	serviceName string
+	tr          *http2.Transport
+}
 
+func NewGRPCClient(cfg GRPCClientConfig) *GRPCClient {
 	sni := cfg.SNI
 	if sni == "" {
 		if h, _, err := net.SplitHostPort(cfg.RemoteAddr); err == nil {
@@ -352,10 +352,25 @@ func DialGRPC(ctx context.Context, cfg GRPCClientConfig) (net.Conn, error) {
 	if serviceName == "" {
 		serviceName = "backhaul.v1.Tunnel"
 	}
-
-	tr := &http2.Transport{
-		AllowHTTP: false,
+	gc := &GRPCClient{
+		cfg:         cfg,
+		sni:         sni,
+		authority:   authority,
+		serviceName: serviceName,
+	}
+	gc.tr = &http2.Transport{
+		AllowHTTP:       false,
+		ReadIdleTimeout: 30 * time.Second,
+		PingTimeout:     15 * time.Second,
 		DialTLSContext: func(dctx context.Context, networkName, addr string, _ *tls.Config) (net.Conn, error) {
+			dialAddr := cfg.RemoteAddr
+			if cfg.EdgeIP != "" {
+				_, port, err := net.SplitHostPort(cfg.RemoteAddr)
+				if err != nil {
+					return nil, fmt.Errorf("grpc: invalid remote_addr: %w", err)
+				}
+				dialAddr = net.JoinHostPort(PickEdgeIP(cfg.EdgeIP), port)
+			}
 			rawConn, err := TcpDialer(dctx, dialAddr, "", cfg.DialTimeout, cfg.KeepAlive, cfg.Nodelay, 1, cfg.SO_RCVBUF, cfg.SO_SNDBUF, cfg.MSS)
 			if err != nil {
 				return nil, err
@@ -363,22 +378,31 @@ func DialGRPC(ctx context.Context, cfg GRPCClientConfig) (net.Conn, error) {
 			return DialUTLSFragmented(dctx, rawConn, sni, cfg.UTLSFingerprint, []string{"h2"}, cfg.TLSFragment)
 		},
 	}
+	return gc
+}
 
+func (g *GRPCClient) CloseIdleConnections() {
+	if g != nil && g.tr != nil {
+		g.tr.CloseIdleConnections()
+	}
+}
+
+func (g *GRPCClient) Dial(ctx context.Context) (net.Conn, error) {
 	pr, pw := io.Pipe()
 	streamCtx, streamCancel := context.WithCancel(ctx)
-	reqURL := fmt.Sprintf("https://%s/%s/Tun", authority, serviceName)
+	reqURL := fmt.Sprintf("https://%s/%s/Tun", g.authority, g.serviceName)
 	req, err := http.NewRequestWithContext(streamCtx, http.MethodPost, reqURL, pr)
 	if err != nil {
 		streamCancel()
 		_ = pw.Close()
 		return nil, err
 	}
-	req.Host = authority
+	req.Host = g.authority
 	req.Header.Set("Content-Type", "application/grpc")
 	req.Header.Set("Te", "trailers")
 	req.Header.Set("User-Agent", "grpc-go/1.64.0")
-	if cfg.Token != "" {
-		req.Header.Set("X-Grpc-Token", cfg.Token)
+	if g.cfg.Token != "" {
+		req.Header.Set("X-Grpc-Token", g.cfg.Token)
 	}
 
 	type respRes struct {
@@ -387,11 +411,11 @@ func DialGRPC(ctx context.Context, cfg GRPCClientConfig) (net.Conn, error) {
 	}
 	resCh := make(chan respRes, 1)
 	go func() {
-		resp, err := tr.RoundTrip(req)
+		resp, err := g.tr.RoundTrip(req)
 		resCh <- respRes{resp, err}
 	}()
 
-	timeout := cfg.DialTimeout
+	timeout := g.cfg.DialTimeout
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
@@ -425,7 +449,11 @@ func DialGRPC(ctx context.Context, cfg GRPCClientConfig) (net.Conn, error) {
 			pw:         pw,
 			cancel:     streamCancel,
 			localAddr:  grpcDummyAddr("local"),
-			remoteAddr: grpcDummyAddr(dialAddr),
+			remoteAddr: grpcDummyAddr(g.cfg.RemoteAddr),
 		}, nil
 	}
+}
+
+func DialGRPC(ctx context.Context, cfg GRPCClientConfig) (net.Conn, error) {
+	return NewGRPCClient(cfg).Dial(ctx)
 }

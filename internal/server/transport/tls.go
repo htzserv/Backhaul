@@ -1,9 +1,11 @@
 package transport
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"fmt"
+	"io"
 	"net"
 	"runtime"
 	"strconv"
@@ -46,6 +48,7 @@ type TlsServerConfig struct {
 	SO_SNDBUF        int
 	ProxyProtocol    bool
 	AcceptUDP        bool
+	FallbackAddr     string
 }
 
 type TlsServerTransport struct {
@@ -110,6 +113,49 @@ func (s *TlsServerTransport) setControl(c net.Conn) {
 	s.controlMu.Lock()
 	s.controlChannel = c
 	s.controlMu.Unlock()
+}
+
+func (s *TlsServerTransport) clearControlIf(cc net.Conn) {
+	s.controlMu.Lock()
+	if s.controlChannel == cc {
+		s.controlChannel = nil
+	}
+	s.controlMu.Unlock()
+}
+
+func (s *TlsServerTransport) proxyFallback(clientConn net.Conn, initialBytes []byte) {
+	defer clientConn.Close()
+	dest := strings.TrimSpace(s.config.FallbackAddr)
+	if dest == "" {
+		return
+	}
+	if _, _, err := net.SplitHostPort(dest); err != nil {
+		dest = net.JoinHostPort(dest, "80")
+	}
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	destConn, err := dialer.DialContext(s.ctx, "tcp", dest)
+	if err != nil {
+		return
+	}
+	defer destConn.Close()
+	if len(initialBytes) > 0 {
+		if _, err := destConn.Write(initialBytes); err != nil {
+			return
+		}
+	}
+	done := make(chan struct{}, 2)
+	go func() {
+		_, _ = io.Copy(destConn, clientConn)
+		done <- struct{}{}
+	}()
+	go func() {
+		_, _ = io.Copy(clientConn, destConn)
+		done <- struct{}{}
+	}()
+	select {
+	case <-done:
+	case <-s.ctx.Done():
+	}
 }
 
 func (s *TlsServerTransport) Start() {
@@ -237,21 +283,24 @@ func (s *TlsServerTransport) tunnelListener() {
 					}
 
 					_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
-					msg, transport, err := utils.ReceiveBinaryTransportString(c)
+					var peekBuf bytes.Buffer
+					var authReader net.Conn = c
+					if s.config.FallbackAddr != "" {
+						authReader = &teeReadConn{Conn: c, r: io.TeeReader(c, &peekBuf)}
+					}
+					msg, transport, err := utils.ReceiveBinaryTransportString(authReader)
 					if err != nil || msg != s.config.Token {
+						_ = c.SetReadDeadline(time.Time{})
+						if s.config.FallbackAddr != "" {
+							s.proxyFallback(c, peekBuf.Bytes())
+							return
+						}
 						c.Close()
 						return
 					}
 					_ = c.SetReadDeadline(time.Time{})
 
 					if transport == utils.SG_Chan {
-						if cc := s.getControl(); cc != nil {
-							s.logger.Warnf("new %s control channel arrived, triggering fast reconnect...", s.modeLabel())
-							c.Close()
-							cc.Close()
-							go s.Restart()
-							return
-						}
 						if err := utils.SendBinaryTransportString(c, s.config.Token, utils.SG_Chan); err != nil {
 							c.Close()
 							return
@@ -259,7 +308,18 @@ func (s *TlsServerTransport) tunnelListener() {
 						select {
 						case s.handshakeChannel <- c:
 						default:
-							c.Close()
+							select {
+							case stale := <-s.handshakeChannel:
+								if stale != nil {
+									_ = stale.Close()
+								}
+							default:
+							}
+							select {
+							case s.handshakeChannel <- c:
+							default:
+								c.Close()
+							}
 						}
 						return
 					}
@@ -312,62 +372,111 @@ func (s *TlsServerTransport) channelHandshake() {
 	}
 }
 
+type teeReadConn struct {
+	net.Conn
+	r io.Reader
+}
+
+func (t *teeReadConn) Read(p []byte) (int, error) {
+	return t.r.Read(p)
+}
+
 func (s *TlsServerTransport) channelHandler() {
-	cc := s.getControl()
-	if cc == nil {
-		return
-	}
 	ticker := time.NewTicker(s.config.Heartbeat)
 	defer ticker.Stop()
 
-	messageChan := make(chan byte, 10)
-	go func() {
-		for {
+	cc := s.getControl()
+	for {
+		if cc == nil {
+			s.usageMonitor.SetStatus(fmt.Sprintf("Disconnected (%s)", s.modeLabel()))
 			select {
 			case <-s.ctx.Done():
 				return
-			default:
+			case nextCC := <-s.handshakeChannel:
+				if nextCC == nil {
+					continue
+				}
+				cc = nextCC
+				s.setControl(cc)
+				s.usageMonitor.SetStatus(fmt.Sprintf("Connected (%s)", s.modeLabel()))
+				s.logger.Infof("%s control channel re-established hitlessly (active sessions preserved)", s.modeLabel())
+			}
+		}
+
+		curCC := cc
+		messageChan := make(chan byte, 16)
+		readDone := make(chan error, 1)
+		go func(conn net.Conn) {
+			for {
 				readTimeout := s.config.Heartbeat*2 + 15*time.Second
 				if readTimeout < 30*time.Second {
 					readTimeout = 30 * time.Second
 				}
-				_ = cc.SetReadDeadline(time.Now().Add(readTimeout))
-				msg, err := utils.ReceiveBinaryByte(cc)
+				_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
+				msg, err := utils.ReceiveBinaryByte(conn)
 				if err != nil {
-					if s.ctx.Err() == nil {
-						s.logger.Warnf("TLS control channel closed: %v", err)
-						go s.Restart()
-					}
+					readDone <- err
 					return
 				}
-				messageChan <- msg
+				select {
+				case messageChan <- msg:
+				case <-s.ctx.Done():
+					return
+				}
 			}
-		}
-	}()
+		}(curCC)
 
-	for {
-		select {
-		case <-s.ctx.Done():
-			_ = cc.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
-			_ = utils.SendBinaryByte(cc, utils.SG_Closed)
-			return
-		case <-s.reqNewConnChan:
-			if err := utils.SendBinaryByte(cc, utils.SG_Chan); err != nil {
-				go s.Restart()
+		active := true
+		for active {
+			select {
+			case <-s.ctx.Done():
+				_ = curCC.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
+				_ = utils.SendBinaryByte(curCC, utils.SG_Closed)
+				_ = curCC.Close()
 				return
-			}
-		case <-ticker.C:
-			if err := utils.SendBinaryByte(cc, utils.SG_HB); err != nil {
-				go s.Restart()
-				return
-			}
-		case msg := <-messageChan:
-			switch msg {
-			case utils.SG_HB:
-			case utils.SG_Closed:
-				s.logger.Infof("received farewell goodbye from %s client, restarting...", s.modeLabel())
-				go s.Restart()
-				return
+			case nextCC := <-s.handshakeChannel:
+				if nextCC == nil || nextCC == curCC {
+					continue
+				}
+				s.logger.Infof("replacing %s control channel hitlessly (active sessions preserved)", s.modeLabel())
+				s.setControl(nextCC)
+				_ = curCC.Close()
+				cc = nextCC
+				s.usageMonitor.SetStatus(fmt.Sprintf("Connected (%s)", s.modeLabel()))
+				active = false
+			case err := <-readDone:
+				if s.ctx.Err() != nil {
+					return
+				}
+				s.logger.Warnf("%s control channel closed (%v); awaiting hitless reconnect...", s.modeLabel(), err)
+				_ = curCC.Close()
+				s.clearControlIf(curCC)
+				cc = nil
+				active = false
+			case <-s.reqNewConnChan:
+				if err := utils.SendBinaryByte(curCC, utils.SG_Chan); err != nil {
+					_ = curCC.Close()
+					s.clearControlIf(curCC)
+					cc = nil
+					active = false
+				}
+			case <-ticker.C:
+				if err := utils.SendBinaryByte(curCC, utils.SG_HB); err != nil {
+					_ = curCC.Close()
+					s.clearControlIf(curCC)
+					cc = nil
+					active = false
+				}
+			case msg := <-messageChan:
+				switch msg {
+				case utils.SG_HB:
+				case utils.SG_Closed:
+					s.logger.Infof("received farewell goodbye from %s client, awaiting reconnect...", s.modeLabel())
+					_ = curCC.Close()
+					s.clearControlIf(curCC)
+					cc = nil
+					active = false
+				}
 			}
 		}
 	}
@@ -577,6 +686,7 @@ func (s *TlsServerTransport) handleMuxSession(session *smux.Session) {
 				case s.reqNewConnChan <- struct{}{}:
 				default:
 				}
+				time.Sleep(25 * time.Millisecond)
 				return
 			}
 			if err := utils.SendBinaryString(stream, incomingConn.remoteAddr); err != nil {

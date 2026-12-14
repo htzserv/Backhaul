@@ -176,6 +176,98 @@ type QUICClientConfig struct {
 	DialTimeout     time.Duration
 }
 
+// QUICClient multiplexes multiple tunnel streams over a shared QUIC connection,
+// automatically re-dialing if the connection drops or the port-hopping window rotates.
+type QUICClient struct {
+	cfg        QUICClientConfig
+	mu         sync.Mutex
+	conn       quic.Connection
+	activeAddr string
+}
+
+func NewQUICClient(cfg QUICClientConfig) *QUICClient {
+	return &QUICClient{cfg: cfg}
+}
+
+func (qc *QUICClient) Close() {
+	qc.mu.Lock()
+	c := qc.conn
+	qc.conn = nil
+	qc.activeAddr = ""
+	qc.mu.Unlock()
+	if c != nil {
+		_ = c.CloseWithError(0, "shutdown")
+	}
+}
+
+func (qc *QUICClient) resolveTarget() (string, string, error) {
+	host, port, err := net.SplitHostPort(qc.cfg.RemoteAddr)
+	if err != nil {
+		return "", "", fmt.Errorf("quic: invalid remote_addr: %w", err)
+	}
+	if qc.cfg.EdgeIP != "" {
+		host = PickEdgeIP(qc.cfg.EdgeIP)
+	}
+	if lo, hi, ok := ParsePortHopRange(qc.cfg.PortHopRange); ok {
+		hopPort := ActiveHopPort(qc.cfg.Token, lo, hi, qc.cfg.PortHopInterval, time.Now())
+		port = strconv.Itoa(hopPort)
+	}
+	sni := qc.cfg.SNI
+	if sni == "" {
+		sni = "www.cloudflare.com"
+	}
+	return net.JoinHostPort(host, port), sni, nil
+}
+
+func (qc *QUICClient) Dial(ctx context.Context) (net.Conn, error) {
+	targetAddr, sni, err := qc.resolveTarget()
+	if err != nil {
+		return nil, err
+	}
+	dialCtx := ctx
+	var cancel context.CancelFunc
+	if qc.cfg.DialTimeout > 0 {
+		dialCtx, cancel = context.WithTimeout(ctx, qc.cfg.DialTimeout)
+		defer cancel()
+	}
+
+	qc.mu.Lock()
+	cur := qc.conn
+	curAddr := qc.activeAddr
+	qc.mu.Unlock()
+
+	if cur != nil && cur.Context().Err() == nil && curAddr == targetAddr {
+		if stream, serr := cur.OpenStreamSync(dialCtx); serr == nil {
+			return &quicStreamConn{stream: stream, conn: cur, closeConn: false}, nil
+		}
+	}
+
+	tlsCfg := &tls.Config{
+		InsecureSkipVerify: true,
+		ServerName:         sni,
+		MinVersion:         tls.VersionTLS13,
+		NextProtos:         []string{"h3"},
+	}
+	newConn, err := quic.DialAddr(dialCtx, targetAddr, tlsCfg, defaultQUICConfig())
+	if err != nil {
+		return nil, err
+	}
+	stream, err := newConn.OpenStreamSync(dialCtx)
+	if err != nil {
+		_ = newConn.CloseWithError(0, "open stream failed")
+		return nil, err
+	}
+	qc.mu.Lock()
+	old := qc.conn
+	qc.conn = newConn
+	qc.activeAddr = targetAddr
+	qc.mu.Unlock()
+	if old != nil && old != newConn {
+		_ = old.CloseWithError(0, "rotated")
+	}
+	return &quicStreamConn{stream: stream, conn: newConn, closeConn: false}, nil
+}
+
 func DialQUIC(ctx context.Context, cfg QUICClientConfig) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(cfg.RemoteAddr)
 	if err != nil {

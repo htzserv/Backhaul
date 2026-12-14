@@ -380,6 +380,26 @@ func (c *Client) Start() {
 		if isMux {
 			label = "GRPCMUX"
 		}
+		grpcDialer := network.NewGRPCClient(network.GRPCClientConfig{
+			RemoteAddr:      c.config.RemoteAddr,
+			EdgeIP:          c.config.EdgeIP,
+			SNI:             c.config.SNI,
+			Authority:       c.config.GRPCAuthority,
+			ServiceName:     c.config.GRPCServiceName,
+			Token:           c.config.Token,
+			UTLSFingerprint: c.config.UTLSFingerprint,
+			TLSFragment:     c.config.TLSFragment,
+			DialTimeout:     time.Duration(c.config.DialTimeout) * time.Second,
+			KeepAlive:       time.Duration(c.config.Keepalive) * time.Second,
+			Nodelay:         c.config.Nodelay,
+			SO_RCVBUF:       c.config.SO_RCVBUF,
+			SO_SNDBUF:       c.config.SO_SNDBUF,
+			MSS:             c.config.MSS,
+		})
+		go func() {
+			<-c.ctx.Done()
+			grpcDialer.CloseIdleConnections()
+		}()
 		grpcClient := transport.NewStreamClient(c.ctx, &transport.StreamClientConfig{
 			Label:            label,
 			RemoteAddr:       c.config.RemoteAddr,
@@ -401,22 +421,7 @@ func (c *Client) Start() {
 			SO_RCVBUF:        c.config.SO_RCVBUF,
 			SO_SNDBUF:        c.config.SO_SNDBUF,
 			DialFn: func(ctx context.Context, isControl bool) (net.Conn, error) {
-				return network.DialGRPC(ctx, network.GRPCClientConfig{
-					RemoteAddr:      c.config.RemoteAddr,
-					EdgeIP:          c.config.EdgeIP,
-					SNI:             c.config.SNI,
-					Authority:       c.config.GRPCAuthority,
-					ServiceName:     c.config.GRPCServiceName,
-					Token:           c.config.Token,
-					UTLSFingerprint: c.config.UTLSFingerprint,
-					TLSFragment:     c.config.TLSFragment,
-					DialTimeout:     time.Duration(c.config.DialTimeout) * time.Second,
-					KeepAlive:       time.Duration(c.config.Keepalive) * time.Second,
-					Nodelay:         c.config.Nodelay,
-					SO_RCVBUF:       c.config.SO_RCVBUF,
-					SO_SNDBUF:       c.config.SO_SNDBUF,
-					MSS:             c.config.MSS,
-				})
+				return grpcDialer.Dial(ctx)
 			},
 		}, c.logger)
 		go grpcClient.Start()
@@ -427,6 +432,19 @@ func (c *Client) Start() {
 		if isMux {
 			label = "QUICMUX"
 		}
+		quicDialer := network.NewQUICClient(network.QUICClientConfig{
+			RemoteAddr:      c.config.RemoteAddr,
+			EdgeIP:          c.config.EdgeIP,
+			SNI:             c.config.SNI,
+			Token:           c.config.Token,
+			PortHopRange:    c.config.PortHopRange,
+			PortHopInterval: c.config.PortHopInterval,
+			DialTimeout:     time.Duration(c.config.DialTimeout) * time.Second,
+		})
+		go func() {
+			<-c.ctx.Done()
+			quicDialer.Close()
+		}()
 		quicClient := transport.NewStreamClient(c.ctx, &transport.StreamClientConfig{
 			Label:            label,
 			RemoteAddr:       c.config.RemoteAddr,
@@ -448,15 +466,7 @@ func (c *Client) Start() {
 			SO_RCVBUF:        c.config.SO_RCVBUF,
 			SO_SNDBUF:        c.config.SO_SNDBUF,
 			DialFn: func(ctx context.Context, isControl bool) (net.Conn, error) {
-				return network.DialQUIC(ctx, network.QUICClientConfig{
-					RemoteAddr:      c.config.RemoteAddr,
-					EdgeIP:          c.config.EdgeIP,
-					SNI:             c.config.SNI,
-					Token:           c.config.Token,
-					PortHopRange:    c.config.PortHopRange,
-					PortHopInterval: c.config.PortHopInterval,
-					DialTimeout:     time.Duration(c.config.DialTimeout) * time.Second,
-				})
+				return quicDialer.Dial(ctx)
 			},
 		}, c.logger)
 		go quicClient.Start()

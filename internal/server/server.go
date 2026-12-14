@@ -155,6 +155,7 @@ func (s *Server) Start() {
 			SO_SNDBUF:        s.config.SO_SNDBUF,
 			ProxyProtocol:    s.config.ProxyProtocol,
 			AcceptUDP:        s.config.AcceptUDP,
+			FallbackAddr:     s.config.FallbackAddr,
 		}
 		tlsServer := transport.NewTLSServer(s.ctx, tlsCfg, s.logger)
 		s.setStatusFn(tlsServer.Status)

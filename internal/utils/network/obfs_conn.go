@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"time"
 )
 
 const (
@@ -23,9 +24,10 @@ const (
 // XOR-masked frame length headers, and optional random packet-size padding.
 type ObfsConn struct {
 	net.Conn
-	token    string
-	isServer bool
-	maxPad   int
+	token       string
+	isServer    bool
+	maxPad      int
+	checkReplay func([obfsSaltSize]byte) bool
 
 	writeMu sync.Mutex
 	wInit   bool
@@ -127,6 +129,9 @@ func (c *ObfsConn) initReadLocked() error {
 	var salt [obfsSaltSize]byte
 	if _, err := io.ReadFull(c.Conn, salt[:]); err != nil {
 		return err
+	}
+	if c.isServer && c.checkReplay != nil && !c.checkReplay(salt) {
+		return errors.New("obfs: replayed salt rejected")
 	}
 	dir := "s2c"
 	if c.isServer {
@@ -249,12 +254,38 @@ func (c *ObfsConn) Read(p []byte) (int, error) {
 
 type obfsListener struct {
 	net.Listener
-	token  string
-	maxPad int
+	token    string
+	maxPad   int
+	replayMu sync.Mutex
+	seenSalt map[[obfsSaltSize]byte]int64
 }
 
 func ListenObfs(raw net.Listener, token string, maxPad int) net.Listener {
-	return &obfsListener{Listener: raw, token: token, maxPad: maxPad}
+	return &obfsListener{
+		Listener: raw,
+		token:    token,
+		maxPad:   maxPad,
+		seenSalt: make(map[[obfsSaltSize]byte]int64),
+	}
+}
+
+func (l *obfsListener) checkAndMarkSalt(salt [obfsSaltSize]byte) bool {
+	now := time.Now().Unix()
+	l.replayMu.Lock()
+	defer l.replayMu.Unlock()
+	if len(l.seenSalt) > 1024 {
+		cutoff := now - 300
+		for k, ts := range l.seenSalt {
+			if ts < cutoff {
+				delete(l.seenSalt, k)
+			}
+		}
+	}
+	if _, dup := l.seenSalt[salt]; dup {
+		return false
+	}
+	l.seenSalt[salt] = now
+	return true
 }
 
 func (l *obfsListener) Accept() (net.Conn, error) {
@@ -262,5 +293,7 @@ func (l *obfsListener) Accept() (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return WrapObfsServer(c, l.token, l.maxPad), nil
+	oc := newObfsConn(c, l.token, true, l.maxPad)
+	oc.checkReplay = l.checkAndMarkSalt
+	return oc, nil
 }

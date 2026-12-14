@@ -179,10 +179,57 @@ func DialUTLS(ctx context.Context, rawConn net.Conn, sni, fingerprint string, ne
 	return uConn, nil
 }
 
+// findClientHelloSNISplit locates the midpoint of the SNI hostname inside a TLS ClientHello
+// handshake payload so fragmentation cleanly bisects the SNI across 2-3 records instead of
+// generating 50+ micro-records for post-quantum Chrome ClientHellos.
+func findClientHelloSNISplit(payload []byte) (int, bool) {
+	if len(payload) < 44 || payload[0] != 0x01 {
+		return 0, false
+	}
+	pos := 38
+	sidLen := int(payload[pos])
+	pos += 1 + sidLen
+	if pos+2 > len(payload) {
+		return 0, false
+	}
+	csLen := int(binary.BigEndian.Uint16(payload[pos : pos+2]))
+	pos += 2 + csLen
+	if pos+1 > len(payload) {
+		return 0, false
+	}
+	compLen := int(payload[pos])
+	pos += 1 + compLen
+	if pos+2 > len(payload) {
+		return 0, false
+	}
+	extTotal := int(binary.BigEndian.Uint16(payload[pos : pos+2]))
+	pos += 2
+	extEnd := pos + extTotal
+	if extEnd > len(payload) {
+		extEnd = len(payload)
+	}
+	for pos+4 <= extEnd {
+		extType := binary.BigEndian.Uint16(payload[pos : pos+2])
+		extLen := int(binary.BigEndian.Uint16(payload[pos+2 : pos+4]))
+		pos += 4
+		if pos+extLen > extEnd {
+			break
+		}
+		if extType == 0x0000 && extLen >= 7 {
+			nameLen := int(binary.BigEndian.Uint16(payload[pos+3 : pos+5]))
+			if nameLen >= 2 && pos+5+nameLen <= pos+extLen {
+				return pos + 5 + (nameLen / 2), true
+			}
+		}
+		pos += extLen
+	}
+	return 0, false
+}
+
 // tlsRecordFragmentConn splits the initial TLS ClientHello handshake record
-// into multiple standard RFC-5246/8446 TLS handshake records sent in separate
-// TCP segments with small random delays so SNI-reading DPIs cannot parse it,
-// while every standard TLS server transparently reassembles it.
+// into 2-3 standard RFC-5246/8446 TLS handshake records cutting precisely across
+// the SNI extension with small random delays so SNI-reading DPIs cannot parse it,
+// while staying fast and compatible with post-quantum ClientHellos and REALITY.
 type tlsRecordFragmentConn struct {
 	net.Conn
 	firstWriteDone bool
@@ -203,25 +250,46 @@ func (f *tlsRecordFragmentConn) Write(p []byte) (int, error) {
 			payload := p[5 : 5+recLen]
 			tail := p[5+recLen:]
 
-			offset := 0
-			for offset < len(payload) {
-				chunkSize := 16 + mrand.Intn(33) // 16..48 bytes per TLS record
-				if offset+chunkSize > len(payload) {
-					chunkSize = len(payload) - offset
+			var cuts []int
+			if sniMid, ok := findClientHelloSNISplit(payload); ok && sniMid > 1 && sniMid < len(payload) {
+				// Split once early (pre-SNI header) and once right in the middle of the SNI hostname
+				firstCut := 24 + mrand.Intn(17) // 24..40 bytes
+				if firstCut < sniMid-4 {
+					cuts = []int{firstCut, sniMid, len(payload)}
+				} else {
+					cuts = []int{sniMid, len(payload)}
 				}
-				rec := make([]byte, 5+chunkSize)
+			} else if len(payload) > 120 {
+				c1 := 32 + mrand.Intn(17)
+				c2 := c1 + 48 + mrand.Intn(33)
+				if c2 < len(payload) {
+					cuts = []int{c1, c2, len(payload)}
+				} else {
+					cuts = []int{c1, len(payload)}
+				}
+			} else {
+				cuts = []int{len(payload) / 2, len(payload)}
+			}
+
+			offset := 0
+			for i, end := range cuts {
+				if end <= offset {
+					continue
+				}
+				chunk := payload[offset:end]
+				rec := make([]byte, 5+len(chunk))
 				rec[0] = 0x16
 				rec[1] = major
 				rec[2] = minor
-				binary.BigEndian.PutUint16(rec[3:5], uint16(chunkSize))
-				copy(rec[5:], payload[offset:offset+chunkSize])
+				binary.BigEndian.PutUint16(rec[3:5], uint16(len(chunk)))
+				copy(rec[5:], chunk)
 
 				if _, err := f.Conn.Write(rec); err != nil {
 					return offset, err
 				}
-				offset += chunkSize
-				if offset < len(payload) {
-					time.Sleep(time.Duration(1+mrand.Intn(4)) * time.Millisecond)
+				offset = end
+				if i < len(cuts)-1 {
+					time.Sleep(time.Duration(2+mrand.Intn(4)) * time.Millisecond)
 				}
 			}
 			if len(tail) > 0 {

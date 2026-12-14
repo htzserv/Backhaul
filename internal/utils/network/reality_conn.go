@@ -54,7 +54,7 @@ func verifyRealitySessionID(secret, shortID string, clientRandom, sessionID []by
 		return false
 	}
 	baseSlot := now.Unix() / realityWindowSec
-	for delta := int64(-1); delta <= 1; delta++ {
+	for delta := int64(-2); delta <= 2; delta++ {
 		expected := computeRealitySessionID(secret, shortID, clientRandom, baseSlot+delta)
 		if hmac.Equal(sessionID, expected) {
 			return true
@@ -152,7 +152,7 @@ func readAndParseClientHello(conn net.Conn, timeout time.Duration) ([]byte, *par
 	var hsPayload bytes.Buffer
 	expectedHSLen := -1
 
-	for records := 0; records < 32; records++ {
+	for records := 0; records < 128; records++ {
 		var hdr [5]byte
 		if _, err := io.ReadFull(conn, hdr[:]); err != nil {
 			return raw.Bytes(), nil, err
@@ -257,6 +257,7 @@ type RealityListener struct {
 	ctx        context.Context
 	cancel     context.CancelFunc
 	acceptCh   chan net.Conn
+	hsSem      chan struct{}
 	replayMu   sync.Mutex
 	seenReplay map[[32]byte]int64
 }
@@ -269,6 +270,7 @@ func ListenReality(parentCtx context.Context, raw net.Listener, cfg RealityServe
 		ctx:        ctx,
 		cancel:     cancel,
 		acceptCh:   make(chan net.Conn, 128),
+		hsSem:      make(chan struct{}, 128),
 		seenReplay: make(map[[32]byte]int64),
 	}
 	go rl.acceptLoop()
@@ -284,7 +286,7 @@ func (rl *RealityListener) pruneReplayLoop() {
 		case <-rl.ctx.Done():
 			return
 		case <-ticker.C:
-			cutoff := time.Now().Unix() - realityWindowSec*3
+			cutoff := time.Now().Unix() - realityWindowSec*5
 			rl.replayMu.Lock()
 			for k, ts := range rl.seenReplay {
 				if ts < cutoff {
@@ -334,7 +336,15 @@ func (rl *RealityListener) acceptLoop() {
 				continue
 			}
 		}
-		go rl.handleIncoming(conn)
+		select {
+		case rl.hsSem <- struct{}{}:
+			go func(c net.Conn) {
+				defer func() { <-rl.hsSem }()
+				rl.handleIncoming(c)
+			}(conn)
+		default:
+			_ = conn.Close()
+		}
 	}
 }
 
