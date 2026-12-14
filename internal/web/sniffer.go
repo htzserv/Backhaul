@@ -671,16 +671,8 @@ func (m *Usage) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		connVal = 1
 	}
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-	fmt.Fprintf(w, "# TYPE backhaul_connected gauge
-backhaul_connected %d
-", connVal)
-	fmt.Fprintf(w, "# TYPE backhaul_uptime_seconds gauge
-backhaul_uptime_seconds %d
-", int64(time.Since(m.startedAt).Seconds()))
-	fmt.Fprintf(w, "# TYPE backhaul_traffic_bytes_total counter
-backhaul_traffic_bytes_total %d
-", m.totalTraffic.Load())
-	fmt.Fprintf(w, "# TYPE backhaul_goroutines gauge
-backhaul_goroutines %d
-", runtime.NumGoroutine())
+	fmt.Fprintf(w, "# TYPE backhaul_connected gauge\nbackhaul_connected %d\n", connVal)
+	fmt.Fprintf(w, "# TYPE backhaul_uptime_seconds gauge\nbackhaul_uptime_seconds %d\n", int64(time.Since(m.startedAt).Seconds()))
+	fmt.Fprintf(w, "# TYPE backhaul_traffic_bytes_total counter\nbackhaul_traffic_bytes_total %d\n", m.totalTraffic.Load())
+	fmt.Fprintf(w, "# TYPE backhaul_goroutines gauge\nbackhaul_goroutines %d\n", runtime.NumGoroutine())
 }
