@@ -154,18 +154,39 @@ func (c *TlsClientTransport) dialTLS(nodelay bool, rcvBuf, sndBuf, mss int, retr
 		dialAddr = net.JoinHostPort(network.PickEdgeIP(c.config.EdgeIP), port)
 	}
 
-	rawConn, err := network.TcpDialer(c.ctx, dialAddr, "", c.config.DialTimeOut, c.config.KeepAlive, nodelay, retry, rcvBuf, sndBuf, mss)
-	if err != nil {
-		return nil, err
-	}
-
 	sni := c.config.SNI
 	if sni == "" {
 		sni = c.config.RemoteAddr
 	}
-	hsCtx, cancel := context.WithTimeout(c.ctx, c.config.DialTimeOut)
-	defer cancel()
-	return network.DialUTLSFragmented(hsCtx, rawConn, sni, c.config.UTLSFingerprint, []string{"http/1.1", "h2"}, c.config.TLSFragment)
+
+	// Up to 2 fast in-dial attempts when TLSFragment is enabled so a DPI/Anti-DDoS drop
+	// on fragmented ClientHello falls back to unfragmented uTLS within ~3.5s on the very first dial.
+	maxAttempts := 1
+	if c.config.TLSFragment {
+		maxAttempts = 2
+	}
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		rawConn, err := network.TcpDialer(c.ctx, dialAddr, "", c.config.DialTimeOut, c.config.KeepAlive, nodelay, retry, rcvBuf, sndBuf, mss)
+		if err != nil {
+			return nil, err
+		}
+		hsTimeout := c.config.DialTimeOut
+		if attempt == 0 && maxAttempts > 1 && hsTimeout > 3*time.Second {
+			hsTimeout = 3 * time.Second
+		}
+		hsCtx, cancel := context.WithTimeout(c.ctx, hsTimeout)
+		conn, err := network.DialUTLSFragmented(hsCtx, rawConn, sni, c.config.UTLSFingerprint, []string{"http/1.1", "h2"}, c.config.TLSFragment)
+		cancel()
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+		if c.ctx.Err() != nil {
+			return nil, err
+		}
+	}
+	return nil, lastErr
 }
 
 func (c *TlsClientTransport) channelDialer() {

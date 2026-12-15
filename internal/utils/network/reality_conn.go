@@ -54,7 +54,7 @@ func verifyRealitySessionID(secret, shortID string, clientRandom, sessionID []by
 		return false
 	}
 	baseSlot := now.Unix() / realityWindowSec
-	for delta := int64(-2); delta <= 2; delta++ {
+	for delta := int64(-10); delta <= 10; delta++ {
 		expected := computeRealitySessionID(secret, shortID, clientRandom, baseSlot+delta)
 		if hmac.Equal(sessionID, expected) {
 			return true
@@ -63,8 +63,15 @@ func verifyRealitySessionID(secret, shortID string, clientRandom, sessionID []by
 	return false
 }
 
+var realityAdaptiveMap sync.Map
+
+func getRealityAdaptiveState(key string) *tlsAdaptiveState {
+	v, _ := realityAdaptiveMap.LoadOrStore(key, &tlsAdaptiveState{sticky: -1})
+	return v.(*tlsAdaptiveState)
+}
+
 // DialReality performs a uTLS handshake embedding the REALITY auth tag inside
-// the TLS 1.3 ClientHello SessionID (with optional TLS record fragmentation).
+// the TLS 1.3 ClientHello SessionID with automatic fragment -> no-fragment fallback.
 func DialReality(ctx context.Context, rawConn net.Conn, cfg RealityClientConfig) (net.Conn, error) {
 	sni := cfg.SNI
 	if host, _, err := net.SplitHostPort(sni); err == nil && host != "" {
@@ -74,8 +81,30 @@ func DialReality(ctx context.Context, rawConn net.Conn, cfg RealityClientConfig)
 		sni = "www.cloudflare.com"
 	}
 
+	remoteKey := sni
+	if rawConn != nil && rawConn.RemoteAddr() != nil {
+		remoteKey = rawConn.RemoteAddr().String() + "|" + sni
+	}
+	st := getRealityAdaptiveState(remoteKey)
+	st.mu.Lock()
+	useFrag := cfg.Fragment
+	mode := 0
+	if !useFrag {
+		mode = 1
+	} else if st.sticky >= 0 && time.Since(st.stickyAt) < 10*time.Minute {
+		mode = st.sticky
+		useFrag = (mode == 0)
+	} else {
+		if st.sticky >= 0 {
+			st.sticky = -1
+		}
+		mode = st.failCount % 2
+		useFrag = (mode == 0)
+	}
+	st.mu.Unlock()
+
 	targetConn := rawConn
-	if cfg.Fragment {
+	if useFrag {
 		targetConn = &tlsRecordFragmentConn{Conn: rawConn}
 	}
 
@@ -170,9 +199,20 @@ func DialReality(ctx context.Context, rawConn net.Conn, cfg RealityClientConfig)
 		return nil, fmt.Errorf("reality: marshal ClientHello failed: %w", err)
 	}
 	if err := uConn.HandshakeContext(ctx); err != nil {
+		st.mu.Lock()
+		st.failCount++
+		if st.sticky == mode {
+			st.sticky = -1
+		}
+		st.mu.Unlock()
 		rawConn.Close()
 		return nil, fmt.Errorf("reality: TLS handshake failed: %w", err)
 	}
+	st.mu.Lock()
+	st.failCount = 0
+	st.sticky = mode
+	st.stickyAt = time.Now()
+	st.mu.Unlock()
 	return uConn, nil
 }
 
@@ -333,7 +373,7 @@ func (rl *RealityListener) pruneReplayLoop() {
 		case <-rl.ctx.Done():
 			return
 		case <-ticker.C:
-			cutoff := time.Now().Unix() - realityWindowSec*5
+			cutoff := time.Now().Unix() - realityWindowSec*12
 			rl.replayMu.Lock()
 			for k, ts := range rl.seenReplay {
 				if ts < cutoff {

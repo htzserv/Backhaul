@@ -714,7 +714,7 @@ func (m *Usage) handleHealth(w http.ResponseWriter, r *http.Request) {
 	connected := strings.HasPrefix(st, "Connected")
 	resp := map[string]any{
 		"ok":            true,
-		"version":       "v1.3.1",
+		"version":       "v1.3.2",
 		"status":        st,
 		"connected":     connected,
 		"rtt_ms":        float64(int(m.GetRTTMs()*10+0.5)) / 10.0,
@@ -736,7 +736,7 @@ func (m *Usage) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		connVal = 1
 	}
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-	fmt.Fprintf(w, "# TYPE backhaul_info gauge\nbackhaul_info{version=\"v1.3.1\"} 1\n")
+	fmt.Fprintf(w, "# TYPE backhaul_info gauge\nbackhaul_info{version=\"v1.3.2\"} 1\n")
 	fmt.Fprintf(w, "# TYPE backhaul_connected gauge\nbackhaul_connected %d\n", connVal)
 	fmt.Fprintf(w, "# TYPE backhaul_rtt_ms gauge\nbackhaul_rtt_ms %.2f\n", m.GetRTTMs())
 	fmt.Fprintf(w, "# TYPE backhaul_hb_loss_ratio gauge\nbackhaul_hb_loss_ratio %.4f\n", m.GetHBLossPct()/100.0)

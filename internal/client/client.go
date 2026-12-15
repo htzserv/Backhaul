@@ -364,19 +364,39 @@ func (c *Client) Start() {
 					nodelay = true
 					rcv, snd, mss = 0, 0, 0
 				}
-				rawConn, err := network.TcpDialer(ctx, dialAddr, "", time.Duration(c.config.DialTimeout)*time.Second, time.Duration(c.config.Keepalive)*time.Second, nodelay, 2, rcv, snd, mss)
-				if err != nil {
-					return nil, err
+				dialTO := time.Duration(c.config.DialTimeout) * time.Second
+				maxAttempts := 1
+				if c.config.TLSFragment {
+					maxAttempts = 2
 				}
-				hsCtx, cancel := context.WithTimeout(ctx, time.Duration(c.config.DialTimeout)*time.Second)
-				defer cancel()
-				return network.DialReality(hsCtx, rawConn, network.RealityClientConfig{
-					SNI:         c.config.SNI,
-					Fingerprint: c.config.UTLSFingerprint,
-					Secret:      c.config.RealitySecret,
-					ShortID:     c.config.RealityShortID,
-					Fragment:    c.config.TLSFragment,
-				})
+				var lastErr error
+				for attempt := 0; attempt < maxAttempts; attempt++ {
+					rawConn, err := network.TcpDialer(ctx, dialAddr, "", dialTO, time.Duration(c.config.Keepalive)*time.Second, nodelay, 2, rcv, snd, mss)
+					if err != nil {
+						return nil, err
+					}
+					hsTO := dialTO
+					if attempt == 0 && maxAttempts > 1 && hsTO > 3*time.Second {
+						hsTO = 3 * time.Second
+					}
+					hsCtx, cancel := context.WithTimeout(ctx, hsTO)
+					conn, err := network.DialReality(hsCtx, rawConn, network.RealityClientConfig{
+						SNI:         c.config.SNI,
+						Fingerprint: c.config.UTLSFingerprint,
+						Secret:      c.config.RealitySecret,
+						ShortID:     c.config.RealityShortID,
+						Fragment:    c.config.TLSFragment,
+					})
+					cancel()
+					if err == nil {
+						return conn, nil
+					}
+					lastErr = err
+					if ctx.Err() != nil {
+						return nil, err
+					}
+				}
+				return nil, lastErr
 			},
 		}, c.logger)
 		go realityClient.Start()
