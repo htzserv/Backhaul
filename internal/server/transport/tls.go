@@ -36,6 +36,7 @@ type TlsServerConfig struct {
 	Mux              bool
 	KeepAlive        time.Duration
 	Heartbeat        time.Duration
+	HeartbeatJitter  int
 	ChannelSize      int
 	MuxCon           int
 	MuxVersion       int
@@ -201,7 +202,14 @@ func (s *TlsServerTransport) Restart() {
 	if s.cancel != nil {
 		s.cancel()
 	}
-	time.Sleep(1500 * time.Millisecond)
+	if s.parentctx.Err() != nil {
+		return
+	}
+	select {
+	case <-s.parentctx.Done():
+		return
+	case <-time.After(1500 * time.Millisecond):
+	}
 
 	ctx, cancel := context.WithCancel(s.parentctx)
 	s.ctx = ctx
@@ -268,6 +276,9 @@ func (s *TlsServerTransport) tunnelListener() {
 			default:
 				conn, err := tlsListener.Accept()
 				if err != nil {
+					if s.ctx.Err() != nil {
+						return
+					}
 					continue
 				}
 
@@ -289,7 +300,7 @@ func (s *TlsServerTransport) tunnelListener() {
 						authReader = &teeReadConn{Conn: c, r: io.TeeReader(c, &peekBuf)}
 					}
 					msg, transport, err := utils.ReceiveBinaryTransportString(authReader)
-					if err != nil || msg != s.config.Token {
+					if err != nil || !utils.EqualToken(msg, s.config.Token) {
 						_ = c.SetReadDeadline(time.Time{})
 						if s.config.FallbackAddr != "" {
 							s.proxyFallback(c, peekBuf.Bytes())
@@ -382,8 +393,9 @@ func (t *teeReadConn) Read(p []byte) (int, error) {
 }
 
 func (s *TlsServerTransport) channelHandler() {
-	ticker := time.NewTicker(s.config.Heartbeat)
-	defer ticker.Stop()
+	hbTimer := time.NewTimer(utils.NextJitteredInterval(s.config.Heartbeat, s.config.HeartbeatJitter))
+	defer hbTimer.Stop()
+	var lastHBSent time.Time
 
 	cc := s.getControl()
 	for {
@@ -460,7 +472,10 @@ func (s *TlsServerTransport) channelHandler() {
 					cc = nil
 					active = false
 				}
-			case <-ticker.C:
+			case <-hbTimer.C:
+				hbTimer.Reset(utils.NextJitteredInterval(s.config.Heartbeat, s.config.HeartbeatJitter))
+				lastHBSent = time.Now()
+				s.usageMonitor.RecordHeartbeatSent()
 				if err := utils.SendBinaryByte(curCC, utils.SG_HB); err != nil {
 					_ = curCC.Close()
 					s.clearControlIf(curCC)
@@ -470,6 +485,10 @@ func (s *TlsServerTransport) channelHandler() {
 			case msg := <-messageChan:
 				switch msg {
 				case utils.SG_HB:
+					if !lastHBSent.IsZero() {
+						s.usageMonitor.RecordHeartbeatRTT(time.Since(lastHBSent))
+						lastHBSent = time.Time{}
+					}
 				case utils.SG_Closed:
 					s.logger.Infof("received farewell goodbye from %s client, awaiting reconnect...", s.modeLabel())
 					_ = curCC.Close()

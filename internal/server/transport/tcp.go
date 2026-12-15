@@ -121,7 +121,14 @@ func (s *TcpTransport) Restart() {
 		s.controlChannel.Close()
 	}
 
-	time.Sleep(2 * time.Second)
+	if s.parentctx.Err() != nil {
+		return
+	}
+	select {
+	case <-s.parentctx.Done():
+		return
+	case <-time.After(2 * time.Second):
+	}
 
 	ctx, cancel := context.WithCancel(s.parentctx)
 	s.ctx = ctx
@@ -169,7 +176,7 @@ func (s *TcpTransport) channelHandshake() {
 			// Resetting the deadline (removes any existing deadline)
 			conn.SetReadDeadline(time.Time{})
 
-			if msg != s.config.Token {
+			if !utils.EqualToken(msg, s.config.Token) {
 				s.logger.Warnf("invalid security token received: %s", msg)
 				conn.Close()
 				continue

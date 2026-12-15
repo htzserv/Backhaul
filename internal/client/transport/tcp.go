@@ -96,7 +96,14 @@ func (c *TcpTransport) Restart() {
 		c.controlChannel.Close()
 	}
 
-	time.Sleep(2 * time.Second)
+	if c.parentctx.Err() != nil {
+		return
+	}
+	select {
+	case <-c.parentctx.Done():
+		return
+	case <-time.After(2 * time.Second):
+	}
 
 	ctx, cancel := context.WithCancel(c.parentctx)
 	c.ctx = ctx
@@ -159,7 +166,7 @@ func (c *TcpTransport) channelDialer() {
 			// Resetting the deadline (removes any existing deadline)
 			tunnelTCPConn.SetReadDeadline(time.Time{})
 
-			if message == c.config.Token {
+			if utils.EqualToken(message, c.config.Token) {
 				c.controlChannel = tunnelTCPConn
 				c.logger.Info("control channel established successfully")
 

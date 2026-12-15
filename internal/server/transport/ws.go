@@ -89,7 +89,14 @@ func (s *WsTransport) Restart() {
 	if s.cancel != nil {
 		s.cancel()
 	}
-	time.Sleep(1500 * time.Millisecond)
+	if s.parentctx.Err() != nil {
+		return
+	}
+	select {
+	case <-s.parentctx.Done():
+		return
+	case <-time.After(1500 * time.Millisecond):
+	}
 
 	ctx, cancel := context.WithCancel(s.parentctx)
 	s.ctx = ctx

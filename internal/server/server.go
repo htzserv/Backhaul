@@ -59,8 +59,15 @@ func NewServer(cfg *config.ServerConfig, parentCtx context.Context) *Server {
 func (s *Server) Start() {
 	if s.config.PPROF {
 		go func() {
-			s.logger.Info("pprof started at port 6060")
-			_ = http.ListenAndServe("0.0.0.0:6060", nil)
+			pprofSrv := &http.Server{Addr: "127.0.0.1:6060", Handler: nil, ReadHeaderTimeout: 10 * time.Second}
+			go func() {
+				<-s.ctx.Done()
+				_ = pprofSrv.Close()
+			}()
+			s.logger.Info("pprof started at 127.0.0.1:6060")
+			if err := pprofSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				s.logger.Warnf("pprof server error: %v", err)
+			}
 		}()
 	}
 
@@ -143,6 +150,7 @@ func (s *Server) Start() {
 			Mux:              s.config.Transport == config.TLSMUX,
 			KeepAlive:        time.Duration(s.config.Keepalive) * time.Second,
 			Heartbeat:        time.Duration(s.config.Heartbeat) * time.Second,
+			HeartbeatJitter:  s.config.HeartbeatJitter,
 			ChannelSize:      s.config.ChannelSize,
 			MuxCon:           s.config.MuxCon,
 			MuxVersion:       s.config.MuxVersion,
@@ -238,6 +246,7 @@ func (s *Server) Start() {
 			MaxReceiveBuffer: s.config.MaxReceiveBuffer,
 			MaxStreamBuffer:  s.config.MaxStreamBuffer,
 			Heartbeat:        time.Duration(s.config.Heartbeat) * time.Second,
+			HeartbeatJitter:  s.config.HeartbeatJitter,
 			ChannelSize:      s.config.ChannelSize,
 			WebPort:          s.config.WebPort,
 			ProxyProtocol:    s.config.ProxyProtocol,
@@ -279,6 +288,7 @@ func (s *Server) Start() {
 			Sniffer:          s.config.Sniffer,
 			KeepAlive:        time.Duration(s.config.Keepalive) * time.Second,
 			Heartbeat:        time.Duration(s.config.Heartbeat) * time.Second,
+			HeartbeatJitter:  s.config.HeartbeatJitter,
 			ChannelSize:      s.config.ChannelSize,
 			MuxCon:           s.config.MuxCon,
 			MuxVersion:       s.config.MuxVersion,
@@ -312,6 +322,7 @@ func (s *Server) Start() {
 			Sniffer:          s.config.Sniffer,
 			Mux:              isMux,
 			Heartbeat:        time.Duration(s.config.Heartbeat) * time.Second,
+			HeartbeatJitter:  s.config.HeartbeatJitter,
 			ChannelSize:      s.config.ChannelSize,
 			MuxCon:           s.config.MuxCon,
 			MuxVersion:       s.config.MuxVersion,
@@ -355,6 +366,7 @@ func (s *Server) Start() {
 			Sniffer:          s.config.Sniffer,
 			Mux:              isMux,
 			Heartbeat:        time.Duration(s.config.Heartbeat) * time.Second,
+			HeartbeatJitter:  s.config.HeartbeatJitter,
 			ChannelSize:      s.config.ChannelSize,
 			MuxCon:           s.config.MuxCon,
 			MuxVersion:       s.config.MuxVersion,
@@ -408,6 +420,7 @@ func (s *Server) Start() {
 			Sniffer:          s.config.Sniffer,
 			Mux:              isMux,
 			Heartbeat:        time.Duration(s.config.Heartbeat) * time.Second,
+			HeartbeatJitter:  s.config.HeartbeatJitter,
 			ChannelSize:      s.config.ChannelSize,
 			MuxCon:           s.config.MuxCon,
 			MuxVersion:       s.config.MuxVersion,
@@ -460,6 +473,7 @@ func (s *Server) Start() {
 			Sniffer:          s.config.Sniffer,
 			Mux:              isMux,
 			Heartbeat:        time.Duration(s.config.Heartbeat) * time.Second,
+			HeartbeatJitter:  s.config.HeartbeatJitter,
 			ChannelSize:      s.config.ChannelSize,
 			MuxCon:           s.config.MuxCon,
 			MuxVersion:       s.config.MuxVersion,

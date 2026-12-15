@@ -34,6 +34,7 @@ type XhttpServerConfig struct {
 	Sniffer          bool
 	KeepAlive        time.Duration
 	Heartbeat        time.Duration
+	HeartbeatJitter  int
 	ChannelSize      int
 	MuxCon           int
 	MuxVersion       int
@@ -55,16 +56,18 @@ type XhttpServerTransport struct {
 	ctx            context.Context
 	cancel         context.CancelFunc
 	logger         *logrus.Logger
-	rawChannel     chan net.Conn
-	muxChannel     chan *smux.Session
-	localChannel   chan LocalTCPConn
-	reqNewConnChan chan struct{}
-	controlMu      sync.RWMutex
-	controlChannel net.Conn
-	usageMonitor   *web.Usage
-	restartMutex   sync.Mutex
-	streamCounter  int32
-	sessionCounter int32
+	rawChannel       chan net.Conn
+	muxChannel       chan *smux.Session
+	handshakeChannel chan net.Conn
+	localChannel     chan LocalTCPConn
+	reqNewConnChan   chan struct{}
+	controlMu        sync.RWMutex
+	controlChannel   net.Conn
+	workersStarted   atomic.Bool
+	usageMonitor     *web.Usage
+	restartMutex     sync.Mutex
+	streamCounter    int32
+	sessionCounter   int32
 }
 
 func NewXHTTPServer(parentCtx context.Context, cfg *XhttpServerConfig, logger *logrus.Logger) *XhttpServerTransport {
@@ -83,9 +86,10 @@ func NewXHTTPServer(parentCtx context.Context, cfg *XhttpServerConfig, logger *l
 		ctx:            ctx,
 		cancel:         cancel,
 		logger:         logger,
-		rawChannel:     make(chan net.Conn, cfg.ChannelSize),
-		muxChannel:     make(chan *smux.Session, cfg.ChannelSize),
-		localChannel:   make(chan LocalTCPConn, cfg.ChannelSize),
+		rawChannel:       make(chan net.Conn, cfg.ChannelSize),
+		muxChannel:       make(chan *smux.Session, cfg.ChannelSize),
+		handshakeChannel: make(chan net.Conn, 16),
+		localChannel:     make(chan LocalTCPConn, cfg.ChannelSize),
 		reqNewConnChan: make(chan struct{}, cfg.ChannelSize),
 		usageMonitor:   web.NewDataStore(fmt.Sprintf(":%v", cfg.WebPort), ctx, cfg.SnifferLog, cfg.Sniffer, &cfg.TunnelStatus, logger),
 	}
@@ -108,6 +112,14 @@ func (s *XhttpServerTransport) getControl() net.Conn {
 func (s *XhttpServerTransport) setControl(c net.Conn) {
 	s.controlMu.Lock()
 	s.controlChannel = c
+	s.controlMu.Unlock()
+}
+
+func (s *XhttpServerTransport) clearControlIf(cc net.Conn) {
+	s.controlMu.Lock()
+	if s.controlChannel == cc {
+		s.controlChannel = nil
+	}
 	s.controlMu.Unlock()
 }
 
@@ -134,15 +146,24 @@ func (s *XhttpServerTransport) Restart() {
 	if s.cancel != nil {
 		s.cancel()
 	}
-	time.Sleep(1500 * time.Millisecond)
+	if s.parentctx.Err() != nil {
+		return
+	}
+	select {
+	case <-s.parentctx.Done():
+		return
+	case <-time.After(1500 * time.Millisecond):
+	}
 
 	ctx, cancel := context.WithCancel(s.parentctx)
 	s.ctx = ctx
 	s.cancel = cancel
 	s.rawChannel = make(chan net.Conn, s.config.ChannelSize)
 	s.muxChannel = make(chan *smux.Session, s.config.ChannelSize)
+	s.handshakeChannel = make(chan net.Conn, 16)
 	s.localChannel = make(chan LocalTCPConn, s.config.ChannelSize)
 	s.reqNewConnChan = make(chan struct{}, s.config.ChannelSize)
+	s.workersStarted.Store(false)
 	s.setControl(nil)
 	atomic.StoreInt32(&s.streamCounter, 0)
 	atomic.StoreInt32(&s.sessionCounter, 0)
@@ -154,28 +175,39 @@ func (s *XhttpServerTransport) Restart() {
 func (s *XhttpServerTransport) tunnelListener() {
 	handler := network.NewXHTTPServerHandler(s.ctx, s.config.BindAddr, s.config.XHTTPPath, s.config.XHTTPHost, s.config.Token, s.config.FallbackAddr, func(purpose string, conn net.Conn) {
 		if purpose == "channel" {
-			if cc := s.getControl(); cc != nil {
-				s.logger.Warn("new xhttp control channel requested, triggering fast reconnect...")
-				cc.Close()
-				conn.Close()
-				go s.Restart()
+			if !s.workersStarted.Swap(true) {
+				s.setControl(conn)
+				s.usageMonitor.SetStatus(fmt.Sprintf("Connected (%s)", s.config.Mode))
+				s.logger.Infof("%s control channel established successfully", s.config.Mode)
+				numCPU := runtime.NumCPU()
+				if numCPU > 4 {
+					numCPU = 4
+				}
+				go s.channelHandler()
+				go s.parsePortMappings()
+				for i := 0; i < numCPU; i++ {
+					if s.isMux() {
+						go s.handleMuxLoop()
+					} else {
+						go s.handleRawLoop()
+					}
+				}
 				return
 			}
-			s.setControl(conn)
-			s.usageMonitor.SetStatus(fmt.Sprintf("Connected (%s)", s.config.Mode))
-			s.logger.Infof("%s control channel established successfully", s.config.Mode)
-
-			numCPU := runtime.NumCPU()
-			if numCPU > 4 {
-				numCPU = 4
-			}
-			go s.channelHandler()
-			go s.parsePortMappings()
-			for i := 0; i < numCPU; i++ {
-				if s.isMux() {
-					go s.handleMuxLoop()
-				} else {
-					go s.handleRawLoop()
+			select {
+			case s.handshakeChannel <- conn:
+			default:
+				select {
+				case stale := <-s.handshakeChannel:
+					if stale != nil {
+						_ = stale.Close()
+					}
+				default:
+				}
+				select {
+				case s.handshakeChannel <- conn:
+				default:
+					_ = conn.Close()
 				}
 			}
 			return
@@ -246,61 +278,109 @@ func (s *XhttpServerTransport) tunnelListener() {
 }
 
 func (s *XhttpServerTransport) channelHandler() {
-	cc := s.getControl()
-	if cc == nil {
-		return
-	}
-	ticker := time.NewTicker(s.config.Heartbeat)
-	defer ticker.Stop()
+	hbTimer := time.NewTimer(utils.NextJitteredInterval(s.config.Heartbeat, s.config.HeartbeatJitter))
+	defer hbTimer.Stop()
+	var lastHBSent time.Time
 
-	messageChan := make(chan byte, 10)
-	go func() {
-		for {
+	cc := s.getControl()
+	for {
+		if cc == nil {
+			s.usageMonitor.SetStatus(fmt.Sprintf("Disconnected (%s)", s.config.Mode))
 			select {
 			case <-s.ctx.Done():
 				return
-			default:
+			case nextCC := <-s.handshakeChannel:
+				if nextCC == nil {
+					continue
+				}
+				cc = nextCC
+				s.setControl(cc)
+				s.usageMonitor.SetStatus(fmt.Sprintf("Connected (%s)", s.config.Mode))
+				s.logger.Infof("%s control channel re-established hitlessly (active sessions preserved)", s.config.Mode)
+			}
+		}
+
+		curCC := cc
+		messageChan := make(chan byte, 16)
+		readDone := make(chan error, 1)
+		go func(conn net.Conn) {
+			for {
 				readTimeout := s.config.Heartbeat*2 + 15*time.Second
 				if readTimeout < 30*time.Second {
 					readTimeout = 30 * time.Second
 				}
-				_ = cc.SetReadDeadline(time.Now().Add(readTimeout))
-				msg, err := utils.ReceiveBinaryByte(cc)
+				_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
+				msg, err := utils.ReceiveBinaryByte(conn)
 				if err != nil {
-					if s.ctx.Err() == nil {
-						s.logger.Warnf("xhttp control channel closed: %v", err)
-						go s.Restart()
-					}
+					readDone <- err
 					return
 				}
-				messageChan <- msg
+				select {
+				case messageChan <- msg:
+				case <-s.ctx.Done():
+					return
+				}
 			}
-		}
-	}()
+		}(curCC)
 
-	for {
-		select {
-		case <-s.ctx.Done():
-			_ = cc.SetWriteDeadline(time.Now().Add(400 * time.Millisecond))
-			_ = utils.SendBinaryByte(cc, utils.SG_Closed)
-			return
-		case <-s.reqNewConnChan:
-			if err := utils.SendBinaryByte(cc, utils.SG_Chan); err != nil {
-				go s.Restart()
+		active := true
+		for active {
+			select {
+			case <-s.ctx.Done():
+				_ = curCC.SetWriteDeadline(time.Now().Add(400 * time.Millisecond))
+				_ = utils.SendBinaryByte(curCC, utils.SG_Closed)
+				_ = curCC.Close()
 				return
-			}
-		case <-ticker.C:
-			if err := utils.SendBinaryByte(cc, utils.SG_HB); err != nil {
-				go s.Restart()
-				return
-			}
-		case msg := <-messageChan:
-			switch msg {
-			case utils.SG_HB:
-			case utils.SG_Closed:
-				s.logger.Infof("received farewell goodbye from %s client, restarting...", s.config.Mode)
-				go s.Restart()
-				return
+			case nextCC := <-s.handshakeChannel:
+				if nextCC == nil || nextCC == curCC {
+					continue
+				}
+				s.logger.Infof("replacing %s control channel hitlessly (active sessions preserved)", s.config.Mode)
+				s.setControl(nextCC)
+				_ = curCC.Close()
+				cc = nextCC
+				s.usageMonitor.SetStatus(fmt.Sprintf("Connected (%s)", s.config.Mode))
+				active = false
+			case err := <-readDone:
+				if s.ctx.Err() != nil {
+					return
+				}
+				s.logger.Warnf("%s control channel closed (%v); awaiting hitless reconnect...", s.config.Mode, err)
+				_ = curCC.Close()
+				s.clearControlIf(curCC)
+				cc = nil
+				active = false
+			case <-s.reqNewConnChan:
+				if err := utils.SendBinaryByte(curCC, utils.SG_Chan); err != nil {
+					_ = curCC.Close()
+					s.clearControlIf(curCC)
+					cc = nil
+					active = false
+				}
+			case <-hbTimer.C:
+				hbTimer.Reset(utils.NextJitteredInterval(s.config.Heartbeat, s.config.HeartbeatJitter))
+				lastHBSent = time.Now()
+				s.usageMonitor.RecordHeartbeatSent()
+				if err := utils.SendBinaryByte(curCC, utils.SG_HB); err != nil {
+					_ = curCC.Close()
+					s.clearControlIf(curCC)
+					cc = nil
+					active = false
+				}
+			case msg := <-messageChan:
+				switch msg {
+				case utils.SG_HB:
+					if !lastHBSent.IsZero() {
+						s.usageMonitor.RecordHeartbeatRTT(time.Since(lastHBSent))
+						lastHBSent = time.Time{}
+					}
+				case utils.SG_Closed:
+					s.logger.Infof("received farewell goodbye from %s client, awaiting hitless reconnect...", s.config.Mode)
+					_ = curCC.Close()
+					s.clearControlIf(curCC)
+					cc = nil
+					active = false
+				}
 			}
 		}
 	}

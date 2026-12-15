@@ -36,8 +36,15 @@ func NewClient(cfg *config.ClientConfig, parentCtx context.Context) *Client {
 func (c *Client) Start() {
 	if c.config.PPROF {
 		go func() {
-			c.logger.Info("pprof started at port 6061")
-			http.ListenAndServe("0.0.0.0:6061", nil)
+			pprofSrv := &http.Server{Addr: "127.0.0.1:6061", Handler: nil, ReadHeaderTimeout: 10 * time.Second}
+			go func() {
+				<-c.ctx.Done()
+				_ = pprofSrv.Close()
+			}()
+			c.logger.Info("pprof started at 127.0.0.1:6061")
+			if err := pprofSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				c.logger.Warnf("pprof server error: %v", err)
+			}
 		}()
 	}
 

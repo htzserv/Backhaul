@@ -2,6 +2,7 @@ package network
 
 import (
 	"context"
+	"crypto/subtle"
 	"crypto/tls"
 	"encoding/binary"
 	"errors"
@@ -169,7 +170,7 @@ func ListenGRPC(parentCtx context.Context, raw net.Listener, cfg GRPCServerConfi
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.URL.Path != expectedPath ||
 			!strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "application/grpc") ||
-			(cfg.Token != "" && r.Header.Get("X-Grpc-Token") != cfg.Token) {
+			(cfg.Token != "" && subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Grpc-Token")), []byte(cfg.Token)) != 1) {
 			if fallbackProxy != nil {
 				fallbackProxy.ServeHTTP(w, r)
 				return

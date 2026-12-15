@@ -31,7 +31,11 @@ func WebSocketDialer(ctx context.Context, addr string, edgeIP string, sni string
 		if i == retries-1 {
 			break
 		}
-		time.Sleep(backoff)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(backoff):
+		}
 		backoff *= 2
 	}
 

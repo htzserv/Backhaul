@@ -131,32 +131,35 @@ func RemoteIPOf(c net.Conn) string {
 }
 
 func TCPConnectionHandler(ctx context.Context, proxyProtocol bool, from net.Conn, to net.Conn, logger *logrus.Logger, usage *web.Usage, remotePort int, sniffer bool) {
-	done := make(chan struct{})
-
 	if proxyProtocol {
 		err := WriteProxyProtocol(from, to)
 		if err != nil {
 			logger.Error(err)
-			from.Close()
-			to.Close()
+			_ = from.Close()
+			_ = to.Close()
 			return
 		}
 	}
 
+	stopWatch := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = from.Close()
+			_ = to.Close()
+		case <-stopWatch:
+		}
+	}()
+	defer close(stopWatch)
+
+	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		transferData(ctx, from, to, logger, usage, remotePort, sniffer)
 	}()
 
 	transferData(ctx, to, from, logger, usage, remotePort, sniffer)
-
-	select {
-	case <-ctx.Done():
-		from.Close()
-		to.Close()
-		return
-	case <-done:
-	}
+	<-done
 }
 
 func transferData(ctx context.Context, from net.Conn, to net.Conn, logger *logrus.Logger, usage *web.Usage, remotePort int, sniffer bool) {

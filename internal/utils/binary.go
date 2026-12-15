@@ -1,11 +1,44 @@
 package utils
 
 import (
+	"crypto/rand"
+	"crypto/subtle"
 	"encoding/binary"
 	"fmt"
 	"io"
 	"net"
+	"time"
 )
+
+// EqualToken compares two authentication tokens in constant time to prevent timing side-channels.
+func EqualToken(a, b string) bool {
+	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
+}
+
+// NextJitteredInterval returns base randomized within +/-jitterPct% to break periodic DPI beacons.
+func NextJitteredInterval(base time.Duration, jitterPct int) time.Duration {
+	if base <= 0 {
+		base = 10 * time.Second
+	}
+	if jitterPct <= 0 {
+		return base
+	}
+	if jitterPct > 50 {
+		jitterPct = 50
+	}
+	span := int64(base) * int64(jitterPct) / 100
+	if span <= 0 {
+		return base
+	}
+	var rb [8]byte
+	_, _ = rand.Read(rb[:])
+	rv := binary.BigEndian.Uint64(rb[:]) % uint64(2*span+1)
+	d := time.Duration(int64(base) - span + int64(rv))
+	if d < 500*time.Millisecond {
+		d = 500 * time.Millisecond
+	}
+	return d
+}
 
 func SendBinaryString(conn interface{}, message string) error {
 	// Header size

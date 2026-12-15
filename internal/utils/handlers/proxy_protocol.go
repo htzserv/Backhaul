@@ -46,14 +46,26 @@ func WriteProxyProtocol(from, to net.Conn) error {
 		return fmt.Errorf("failed to build Proxy Protocol v2 header: %v", err)
 	}
 
-	_, err = to.Write(header)
-	if err != nil {
-		return fmt.Errorf("failed to send Proxy Protocol v2 header: %v", err)
+	for written := 0; written < len(header); {
+		n, werr := to.Write(header[written:])
+		if werr != nil {
+			return fmt.Errorf("failed to send Proxy Protocol v2 header: %v", werr)
+		}
+		written += n
 	}
 	return nil
 }
 
+// BuildProxyProtocolV2UDPHeader builds a HAProxy Proxy Protocol v2 header for UDP/DGRAM (IPv4 or IPv6).
+func BuildProxyProtocolV2UDPHeader(srcIP, dstIP string, srcPort, dstPort int) ([]byte, error) {
+	return buildProxyProtocolV2HeaderProto(srcIP, dstIP, srcPort, dstPort, true)
+}
+
 func buildProxyProtocolV2Header(srcIP, dstIP string, srcPort, dstPort int) ([]byte, error) {
+	return buildProxyProtocolV2HeaderProto(srcIP, dstIP, srcPort, dstPort, false)
+}
+
+func buildProxyProtocolV2HeaderProto(srcIP, dstIP string, srcPort, dstPort int, isUDP bool) ([]byte, error) {
 	var buf bytes.Buffer
 
 	buf.Write([]byte{0x0d, 0x0a, 0x0d, 0x0a, 0x00, 0x0d, 0x0a, 0x51, 0x55, 0x49, 0x54, 0x0a})
@@ -72,6 +84,9 @@ func buildProxyProtocolV2Header(srcIP, dstIP string, srcPort, dstPort int) ([]by
 	var addressLength uint16
 	if src4 != nil && dst4 != nil {
 		familyAndProtocol = 0x11
+		if isUDP {
+			familyAndProtocol = 0x12
+		}
 		addressLength = 12
 		buf.WriteByte(familyAndProtocol)
 		binary.Write(&buf, binary.BigEndian, addressLength)
@@ -84,6 +99,9 @@ func buildProxyProtocolV2Header(srcIP, dstIP string, srcPort, dstPort int) ([]by
 			return nil, fmt.Errorf("invalid IPv6 address (src: %s, dst: %s)", srcIP, dstIP)
 		}
 		familyAndProtocol = 0x21
+		if isUDP {
+			familyAndProtocol = 0x22
+		}
 		addressLength = 36
 		buf.WriteByte(familyAndProtocol)
 		binary.Write(&buf, binary.BigEndian, addressLength)

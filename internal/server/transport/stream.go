@@ -28,6 +28,7 @@ type StreamServerConfig struct {
 	Sniffer          bool
 	Mux              bool
 	Heartbeat        time.Duration
+	HeartbeatJitter  int
 	ChannelSize      int
 	MuxCon           int
 	MuxVersion       int
@@ -158,7 +159,14 @@ func (s *StreamServerTransport) Restart() {
 	if s.cancel != nil {
 		s.cancel()
 	}
-	time.Sleep(1500 * time.Millisecond)
+	if s.parentctx.Err() != nil {
+		return
+	}
+	select {
+	case <-s.parentctx.Done():
+		return
+	case <-time.After(1500 * time.Millisecond):
+	}
 
 	ctx, cancel := context.WithCancel(s.parentctx)
 	s.ctx = ctx
@@ -216,7 +224,7 @@ func (s *StreamServerTransport) tunnelListener() {
 				go func(c net.Conn) {
 					_ = c.SetReadDeadline(time.Now().Add(8 * time.Second))
 					msg, tr, err := utils.ReceiveBinaryTransportString(c)
-					if err != nil || msg != s.config.Token {
+					if err != nil || !utils.EqualToken(msg, s.config.Token) {
 						_ = c.Close()
 						return
 					}
@@ -295,8 +303,9 @@ func (s *StreamServerTransport) channelHandshake() {
 }
 
 func (s *StreamServerTransport) channelHandler() {
-	ticker := time.NewTicker(s.config.Heartbeat)
-	defer ticker.Stop()
+	hbTimer := time.NewTimer(utils.NextJitteredInterval(s.config.Heartbeat, s.config.HeartbeatJitter))
+	defer hbTimer.Stop()
+	var lastHBSent time.Time
 
 	cc := s.getControl()
 	for {
@@ -373,7 +382,10 @@ func (s *StreamServerTransport) channelHandler() {
 					cc = nil
 					active = false
 				}
-			case <-ticker.C:
+			case <-hbTimer.C:
+				hbTimer.Reset(utils.NextJitteredInterval(s.config.Heartbeat, s.config.HeartbeatJitter))
+				lastHBSent = time.Now()
+				s.usageMonitor.RecordHeartbeatSent()
 				if err := utils.SendBinaryByte(curCC, utils.SG_HB); err != nil {
 					_ = curCC.Close()
 					s.clearControlIf(curCC)
@@ -383,6 +395,10 @@ func (s *StreamServerTransport) channelHandler() {
 			case msg := <-messageChan:
 				switch msg {
 				case utils.SG_HB:
+					if !lastHBSent.IsZero() {
+						s.usageMonitor.RecordHeartbeatRTT(time.Since(lastHBSent))
+						lastHBSent = time.Time{}
+					}
 				case utils.SG_Closed:
 					s.logger.Infof("received farewell goodbye from %s client, awaiting reconnect...", s.modeLabel())
 					_ = curCC.Close()

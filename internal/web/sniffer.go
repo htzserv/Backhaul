@@ -41,6 +41,9 @@ type Usage struct {
 	statusMu     sync.RWMutex
 	tunnelStatus *string
 	startedAt    time.Time
+	hbSent       atomic.Uint64
+	hbRecv       atomic.Uint64
+	rttMicros    atomic.Int64
 	saveMu       sync.Mutex // serializes saveUsageData runs
 	statsMu      sync.Mutex // guards the stats cache below
 	cachedStats  *SystemStats
@@ -391,22 +394,19 @@ func (m *Usage) saveUsageData() {
 }
 
 func (m *Usage) getUsageFromFile() []PortUsage {
-	// Check if the file exists
+	if !m.sniffer {
+		return nil
+	}
 	if _, err := os.Stat(m.snifferLog); os.IsNotExist(err) {
-		// If the file does not exist, create it and write "null"
 		file, err := os.OpenFile(m.snifferLog, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0644)
 		if err != nil {
 			m.logger.Errorf("error creating file: %v", err)
 			return nil
 		}
-
-		// Write "null" to the new file
-		if _, err := file.Write([]byte("null")); err != nil {
-			m.logger.Errorf("error writing 'null' to the file: %v", err)
-			file.Close()
-			return nil
+		defer file.Close()
+		if _, err := file.Write([]byte("[]")); err != nil {
+			m.logger.Errorf("error writing initial usage file: %v", err)
 		}
-
 		return nil
 	}
 
@@ -649,13 +649,78 @@ func (m *Usage) GetStatus() string {
 	return *m.tunnelStatus
 }
 
+func (m *Usage) RecordHeartbeatSent() {
+	if m == nil {
+		return
+	}
+	m.hbSent.Add(1)
+}
+
+func (m *Usage) RecordHeartbeatRTT(d time.Duration) {
+	if m == nil {
+		return
+	}
+	m.hbRecv.Add(1)
+	us := d.Microseconds()
+	if us < 100 {
+		us = 100
+	}
+	if us > 30_000_000 {
+		return
+	}
+	// Exponential moving average (70% new, 30% previous) for smooth live RTT
+	prev := m.rttMicros.Load()
+	if prev <= 0 {
+		m.rttMicros.Store(us)
+	} else {
+		m.rttMicros.Store((prev*3 + us*7) / 10)
+	}
+}
+
+func (m *Usage) GetRTTMs() float64 {
+	if m == nil {
+		return 0
+	}
+	us := m.rttMicros.Load()
+	if us <= 0 {
+		return 0
+	}
+	return float64(us) / 1000.0
+}
+
+func (m *Usage) GetHBLossPct() float64 {
+	if m == nil {
+		return 0
+	}
+	sent := m.hbSent.Load()
+	recv := m.hbRecv.Load()
+	if sent <= 1 || recv >= sent {
+		return 0
+	}
+	// Allow 1 in-flight heartbeat without reporting false loss
+	missed := sent - recv
+	if missed <= 1 {
+		return 0
+	}
+	pct := (float64(missed-1) / float64(sent)) * 100.0
+	if pct > 100 {
+		pct = 100
+	}
+	return pct
+}
+
 func (m *Usage) handleHealth(w http.ResponseWriter, r *http.Request) {
 	st := m.GetStatus()
 	connected := strings.HasPrefix(st, "Connected")
 	resp := map[string]any{
 		"ok":            true,
+		"version":       "v1.3.0",
 		"status":        st,
 		"connected":     connected,
+		"rtt_ms":        float64(int(m.GetRTTMs()*10+0.5)) / 10.0,
+		"hb_sent":       m.hbSent.Load(),
+		"hb_recv":       m.hbRecv.Load(),
+		"hb_loss_pct":   float64(int(m.GetHBLossPct()*10+0.5)) / 10.0,
 		"uptime_sec":    int64(time.Since(m.startedAt).Seconds()),
 		"traffic_bytes": m.totalTraffic.Load(),
 		"goroutines":    runtime.NumGoroutine(),
@@ -671,8 +736,34 @@ func (m *Usage) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		connVal = 1
 	}
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	fmt.Fprintf(w, "# TYPE backhaul_info gauge\nbackhaul_info{version=\"v1.3.0\"} 1\n")
 	fmt.Fprintf(w, "# TYPE backhaul_connected gauge\nbackhaul_connected %d\n", connVal)
+	fmt.Fprintf(w, "# TYPE backhaul_rtt_ms gauge\nbackhaul_rtt_ms %.2f\n", m.GetRTTMs())
+	fmt.Fprintf(w, "# TYPE backhaul_hb_loss_ratio gauge\nbackhaul_hb_loss_ratio %.4f\n", m.GetHBLossPct()/100.0)
 	fmt.Fprintf(w, "# TYPE backhaul_uptime_seconds gauge\nbackhaul_uptime_seconds %d\n", int64(time.Since(m.startedAt).Seconds()))
 	fmt.Fprintf(w, "# TYPE backhaul_traffic_bytes_total counter\nbackhaul_traffic_bytes_total %d\n", m.totalTraffic.Load())
 	fmt.Fprintf(w, "# TYPE backhaul_goroutines gauge\nbackhaul_goroutines %d\n", runtime.NumGoroutine())
+	if m.sniffer {
+		perPort := map[int]uint64{}
+		for _, u := range m.getUsageFromFile() {
+			perPort[u.Port] += u.Usage
+		}
+		m.dataStore.Range(func(_, value interface{}) bool {
+			if pu, ok := value.(PortUsage); ok {
+				perPort[pu.Port] += pu.Usage
+			}
+			return true
+		})
+		if len(perPort) > 0 {
+			ports := make([]int, 0, len(perPort))
+			for p := range perPort {
+				ports = append(ports, p)
+			}
+			sort.Ints(ports)
+			fmt.Fprintf(w, "# TYPE backhaul_port_traffic_bytes_total counter\n")
+			for _, p := range ports {
+				fmt.Fprintf(w, "backhaul_port_traffic_bytes_total{port=\"%d\"} %d\n", p, perPort[p])
+			}
+		}
+	}
 }

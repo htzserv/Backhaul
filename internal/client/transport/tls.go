@@ -123,7 +123,14 @@ func (c *TlsClientTransport) Restart() {
 	if c.cancel != nil {
 		c.cancel()
 	}
-	time.Sleep(1500 * time.Millisecond)
+	if c.parentctx.Err() != nil {
+		return
+	}
+	select {
+	case <-c.parentctx.Done():
+		return
+	case <-time.After(1500 * time.Millisecond):
+	}
 
 	ctx, cancel := context.WithCancel(c.parentctx)
 	c.ctx = ctx
@@ -183,7 +190,7 @@ func (c *TlsClientTransport) channelDialer() {
 
 			_ = conn.SetReadDeadline(time.Now().Add(4 * time.Second))
 			msg, _, err := utils.ReceiveBinaryTransportString(conn)
-			if err != nil || msg != c.config.Token {
+			if err != nil || !utils.EqualToken(msg, c.config.Token) {
 				conn.Close()
 				time.Sleep(c.config.RetryInterval)
 				continue

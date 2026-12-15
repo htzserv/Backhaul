@@ -18,6 +18,20 @@ var (
 	logger = utils.NewLogger("info")
 )
 
+func isValidTransport(t config.TransportType) bool {
+	switch t {
+	case config.TCP, config.TCPMUX, config.TLS, config.TLSMUX,
+		config.WS, config.WSS, config.WSMUX, config.WSSMUX,
+		config.UDP, config.KCP, config.KCPMUX,
+		config.XHTTP, config.XHTTPS, config.XHTTPMUX, config.XHTTPSMUX,
+		config.OBFS, config.OBFSMUX, config.REALITY, config.REALITYMUX,
+		config.GRPC, config.GRPCMUX, config.QUIC, config.QUICMUX,
+		config.FAILOVER:
+		return true
+	}
+	return false
+}
+
 // ValidateConfig checks whether a TOML file parses and defines a valid server or client config.
 func ValidateConfig(configPath string) error {
 	cfg, err := loadConfig(configPath)
@@ -26,6 +40,12 @@ func ValidateConfig(configPath string) error {
 	}
 	if cfg.Server.BindAddr == "" && cfg.Client.RemoteAddr == "" {
 		return fmt.Errorf("neither [server].bind_addr nor [client].remote_addr is set")
+	}
+	if cfg.Server.BindAddr != "" && !isValidTransport(cfg.Server.Transport) {
+		return fmt.Errorf("unsupported [server].transport %q", cfg.Server.Transport)
+	}
+	if cfg.Server.BindAddr == "" && cfg.Client.RemoteAddr != "" && !isValidTransport(cfg.Client.Transport) {
+		return fmt.Errorf("unsupported [client].transport %q", cfg.Client.Transport)
 	}
 	return nil
 }

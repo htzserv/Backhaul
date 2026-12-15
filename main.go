@@ -24,11 +24,12 @@ var (
 )
 
 // Define the version of the application
-const version = "v1.2.2"
+const version = "v1.3.0"
 
 func main() {
 	configPath = flag.String("c", "", "path to the configuration file (TOML format)")
 	showVersion := flag.Bool("v", false, "print the version and exit")
+	checkOnly := flag.Bool("check", false, "validate configuration file and exit")
 
 	flag.Parse()
 
@@ -44,6 +45,10 @@ func main() {
 	if err := cmd.ValidateConfig(*configPath); err != nil {
 		logger.Fatalf("invalid configuration: %v", err)
 	}
+	if *checkOnly {
+		fmt.Println("configuration OK")
+		os.Exit(0)
+	}
 
 	appCtx, appCancel := context.WithCancel(context.Background())
 	defer appCancel()
@@ -55,9 +60,11 @@ func main() {
 
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
+	hupChan := make(chan os.Signal, 1)
+	signal.Notify(hupChan, syscall.SIGHUP)
 
 	go cmd.Run(*configPath, curCtx)
-	go hotReload(appCtx)
+	go hotReload(appCtx, hupChan)
 
 	<-sigChan
 	logger.Info("received shutdown signal, stopping...")
@@ -72,11 +79,36 @@ func main() {
 	time.Sleep(1 * time.Second)
 }
 
-func hotReload(appCtx context.Context) {
+func triggerReload(appCtx context.Context, reason string) {
+	if err := cmd.ValidateConfig(*configPath); err != nil {
+		logger.Errorf("Config reload (%s) rejected — keeping active tunnel running: %v", reason, err)
+		return
+	}
+	logger.Infof("Config validated (%s), reloading application...", reason)
+	runMu.Lock()
+	if runCancel != nil {
+		runCancel()
+	}
+	runMu.Unlock()
+
+	select {
+	case <-appCtx.Done():
+		return
+	case <-time.After(1500 * time.Millisecond):
+	}
+
+	runMu.Lock()
+	runCtx, runCancel = context.WithCancel(appCtx)
+	newCtx := runCtx
+	runMu.Unlock()
+
+	go cmd.Run(*configPath, newCtx)
+}
+
+func hotReload(appCtx context.Context, hupChan <-chan os.Signal) {
 	lastModTime, err := getLastModTime(*configPath)
 	if err != nil {
-		logger.Errorf("hot-reload disabled (stat failed): %v", err)
-		return
+		logger.Warnf("file stat failed (mtime watch disabled, SIGHUP still active): %v", err)
 	}
 
 	ticker := time.NewTicker(2 * time.Second)
@@ -86,40 +118,23 @@ func hotReload(appCtx context.Context) {
 		select {
 		case <-appCtx.Done():
 			return
+		case <-hupChan:
+			if mt, serr := getLastModTime(*configPath); serr == nil {
+				lastModTime = mt
+			}
+			triggerReload(appCtx, "SIGHUP")
 		case <-ticker.C:
+			if lastModTime.IsZero() {
+				continue
+			}
 			modTime, err := getLastModTime(*configPath)
 			if err != nil {
 				logger.Errorf("Error checking file modification time: %v", err)
 				continue
 			}
-
 			if modTime.After(lastModTime) {
 				lastModTime = modTime
-				// Validate new config BEFORE shutting down the running instance!
-				if err := cmd.ValidateConfig(*configPath); err != nil {
-					logger.Errorf("Config file changed but is invalid — keeping active tunnel running: %v", err)
-					continue
-				}
-
-				logger.Info("Config file changed and validated, reloading application...")
-				runMu.Lock()
-				if runCancel != nil {
-					runCancel()
-				}
-				runMu.Unlock()
-
-				select {
-				case <-appCtx.Done():
-					return
-				case <-time.After(1500 * time.Millisecond):
-				}
-
-				runMu.Lock()
-				runCtx, runCancel = context.WithCancel(appCtx)
-				newCtx := runCtx
-				runMu.Unlock()
-
-				go cmd.Run(*configPath, newCtx)
+				triggerReload(appCtx, "file changed")
 			}
 		}
 	}

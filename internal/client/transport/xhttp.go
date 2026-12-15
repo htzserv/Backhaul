@@ -148,7 +148,14 @@ func (c *XhttpClientTransport) Restart() {
 		c.sharedClients.Close()
 		c.sharedClients = nil
 	}
-	time.Sleep(1500 * time.Millisecond)
+	if c.parentctx.Err() != nil {
+		return
+	}
+	select {
+	case <-c.parentctx.Done():
+		return
+	case <-time.After(1500 * time.Millisecond):
+	}
 
 	ctx, cancel := context.WithCancel(c.parentctx)
 	c.ctx = ctx

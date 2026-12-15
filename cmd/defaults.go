@@ -105,6 +105,13 @@ func applyDefaults(cfg *config.Config) {
 	if cfg.Server.Heartbeat < 1 {
 		cfg.Server.Heartbeat = deafultHeartbeat
 	}
+	if cfg.Server.HeartbeatJitter == 0 {
+		cfg.Server.HeartbeatJitter = 20
+	} else if cfg.Server.HeartbeatJitter < 0 {
+		cfg.Server.HeartbeatJitter = 0
+	} else if cfg.Server.HeartbeatJitter > 50 {
+		cfg.Server.HeartbeatJitter = 50
+	}
 	if cfg.Client.DialTimeout < 1 {
 		cfg.Client.DialTimeout = defaultDialTimeout
 	}

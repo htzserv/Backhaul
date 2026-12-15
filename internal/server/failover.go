@@ -320,4 +320,133 @@ func (s *Server) startFailover() {
 			}
 		}()
 	}
+
+	if s.config.AcceptUDP {
+		for _, pubAddr := range pubAddrs {
+			listenAddr := pubAddr
+			go func() {
+				uaddr, err := net.ResolveUDPAddr("udp", listenAddr)
+				if err != nil {
+					return
+				}
+				uln, err := net.ListenUDP("udp", uaddr)
+				if err != nil {
+					s.logger.Warnf("failover UDP front-listener %s failed: %v", listenAddr, err)
+					return
+				}
+				defer uln.Close()
+				s.logger.Infof("failover UDP front-listener active on %s", listenAddr)
+				go func() {
+					<-s.ctx.Done()
+					_ = uln.Close()
+				}()
+
+				type udpSession struct {
+					conn     *net.UDPConn
+					lastSeen atomic.Int64
+				}
+				var sessMu sync.Mutex
+				sessions := map[string]*udpSession{}
+				go func() {
+					t := time.NewTicker(30 * time.Second)
+					defer t.Stop()
+					for {
+						select {
+						case <-s.ctx.Done():
+							sessMu.Lock()
+							for k, us := range sessions {
+								_ = us.conn.Close()
+								delete(sessions, k)
+							}
+							sessMu.Unlock()
+							return
+						case <-t.C:
+							cut := time.Now().Add(-60 * time.Second).Unix()
+							sessMu.Lock()
+							for k, us := range sessions {
+								if us.lastSeen.Load() < cut {
+									_ = us.conn.Close()
+									delete(sessions, k)
+								}
+							}
+							sessMu.Unlock()
+						}
+					}
+				}()
+
+				buf := make([]byte, 8192)
+				for {
+					n, cliAddr, err := uln.ReadFromUDP(buf)
+					if err != nil {
+						if s.ctx.Err() != nil {
+							return
+						}
+						continue
+					}
+					if n == 0 {
+						continue
+					}
+					cur := int(activeIdx.Load())
+					dst := ""
+					for step := 0; step < len(backends); step++ {
+						idx := (cur + step) % len(backends)
+						if backends[idx].healthy.Load() {
+							if d := backends[idx].portMap[listenAddr]; d != "" {
+								dst = d
+								break
+							}
+						}
+					}
+					if dst == "" && cur >= 0 && cur < len(backends) {
+						dst = backends[cur].portMap[listenAddr]
+					}
+					if dst == "" {
+						continue
+					}
+					key := cliAddr.String() + "|" + dst
+					sessMu.Lock()
+					us, ok := sessions[key]
+					if !ok {
+						if ra, rerr := net.ResolveUDPAddr("udp", dst); rerr == nil {
+							if dc, derr := net.DialUDP("udp", nil, ra); derr == nil {
+								us = &udpSession{conn: dc}
+								sessions[key] = us
+								go func(sKey string, sObj *udpSession, cAddr *net.UDPAddr) {
+									defer func() {
+										sessMu.Lock()
+										if sessions[sKey] == sObj {
+											delete(sessions, sKey)
+										}
+										sessMu.Unlock()
+										_ = sObj.conn.Close()
+									}()
+									rb := make([]byte, 8192)
+									for {
+										_ = sObj.conn.SetReadDeadline(time.Now().Add(65 * time.Second))
+										rn, rerr := sObj.conn.Read(rb)
+										if rerr != nil {
+											return
+										}
+										sObj.lastSeen.Store(time.Now().Unix())
+										_, _ = uln.WriteToUDP(rb[:rn], cAddr)
+										if s.config.Sniffer {
+											usageMon.AddOrUpdatePort(uaddr.Port, uint64(rn))
+										}
+									}
+								}(key, us, cliAddr)
+							}
+						}
+					}
+					sessMu.Unlock()
+					if us != nil {
+						us.lastSeen.Store(time.Now().Unix())
+						_, _ = us.conn.Write(buf[:n])
+						if s.config.Sniffer {
+							usageMon.AddOrUpdatePort(uaddr.Port, uint64(n))
+						}
+					}
+				}
+			}()
+		}
+	}
 }

@@ -221,7 +221,7 @@ func StartGameModeServer(ctx context.Context, cfg GameModeConfig, logger *logrus
 	peerAddrs := make([]*net.UDPAddr, cfg.Copies)
 	var peerMu sync.RWMutex
 	for i := 0; i < cfg.Copies; i++ {
-		addr, err := net.ResolveUDPAddr("udp", fmt.Sprintf("%s:%d", cfg.BindHost, cfg.BasePort+i))
+		addr, err := net.ResolveUDPAddr("udp", net.JoinHostPort(cfg.BindHost, strconv.Itoa(cfg.BasePort+i)))
 		if err != nil {
 			continue
 		}

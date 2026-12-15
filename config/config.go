@@ -54,6 +54,7 @@ type ServerConfig struct {
 	TLSKeyFile       string        `toml:"tls_key"`
 	SNI              string        `toml:"sni"`
 	Heartbeat        int           `toml:"heartbeat"`
+	HeartbeatJitter  int           `toml:"heartbeat_jitter"`
 	MuxCon           int           `toml:"mux_con"`
 	AcceptUDP        bool          `toml:"accept_udp"`
 	SkipOptz         bool          `toml:"skip_optz"`
