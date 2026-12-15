@@ -178,7 +178,11 @@ func (c *TlsClientTransport) channelDialer() {
 			conn, err := c.dialTLS(true, 0, 0, 0, 2)
 			if err != nil {
 				c.logger.Errorf("%s channel dialer: %v", c.modeLabel(), err)
-				time.Sleep(c.config.RetryInterval)
+				select {
+				case <-c.ctx.Done():
+					return
+				case <-time.After(c.config.RetryInterval):
+				}
 				continue
 			}
 

@@ -101,7 +101,54 @@ func DialReality(ctx context.Context, rawConn net.Conn, cfg RealityClientConfig)
 		helloID = utls.HelloRandomizedALPN
 	}
 
-	uConn := utls.UClient(targetConn, uCfg, helloID)
+	var uConn *utls.UConn
+	if helloID != utls.HelloRandomizedALPN {
+		if spec, serr := utls.UTLSIdToSpec(helloID); serr == nil {
+			for _, ext := range spec.Extensions {
+				if ks, ok := ext.(*utls.KeyShareExtension); ok {
+					compact := make([]utls.KeyShare, 0, len(ks.KeyShares))
+					hasX := false
+					for _, sh := range ks.KeyShares {
+						switch sh.Group {
+						case utls.GREASE_PLACEHOLDER, utls.CurveP256, utls.CurveP384:
+							compact = append(compact, sh)
+						case utls.X25519:
+							compact = append(compact, sh)
+							hasX = true
+						}
+					}
+					if !hasX {
+						compact = append(compact, utls.KeyShare{Group: utls.X25519})
+					}
+					ks.KeyShares = compact
+				}
+				if sc, ok := ext.(*utls.SupportedCurvesExtension); ok {
+					compact := make([]utls.CurveID, 0, len(sc.Curves))
+					hasX := false
+					for _, cid := range sc.Curves {
+						switch cid {
+						case utls.GREASE_PLACEHOLDER, utls.CurveP256, utls.CurveP384, utls.CurveP521:
+							compact = append(compact, cid)
+						case utls.X25519:
+							compact = append(compact, cid)
+							hasX = true
+						}
+					}
+					if !hasX {
+						compact = append(compact, utls.X25519)
+					}
+					sc.Curves = compact
+				}
+			}
+			uConn = utls.UClient(targetConn, uCfg, utls.HelloCustom)
+			if aerr := uConn.ApplyPreset(&spec); aerr != nil {
+				uConn = utls.UClient(targetConn, uCfg, helloID)
+			}
+		}
+	}
+	if uConn == nil {
+		uConn = utls.UClient(targetConn, uCfg, helloID)
+	}
 	if err := uConn.BuildHandshakeState(); err != nil {
 		rawConn.Close()
 		return nil, fmt.Errorf("reality: build handshake failed: %w", err)

@@ -15,6 +15,7 @@ import (
 	mrand "math/rand"
 	"net"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -136,33 +137,67 @@ func DialUTLS(ctx context.Context, rawConn net.Conn, sni, fingerprint string, ne
 		}
 		spec, err := utls.UTLSIdToSpec(helloID)
 		if err == nil {
-			if len(nextProtos) > 0 {
-				hasH2 := false
-				for _, p := range nextProtos {
-					if p == "h2" {
-						hasH2 = true
-						break
+			hasH2 := false
+			for _, p := range nextProtos {
+				if p == "h2" {
+					hasH2 = true
+					break
+				}
+			}
+			alpnSet := false
+			filtered := make([]utls.TLSExtension, 0, len(spec.Extensions))
+			for _, ext := range spec.Extensions {
+				if len(nextProtos) > 0 && !hasH2 {
+					if _, isALPS := ext.(*utls.ApplicationSettingsExtension); isALPS {
+						continue
 					}
 				}
-				alpnSet := false
-				filtered := make([]utls.TLSExtension, 0, len(spec.Extensions))
-				for _, ext := range spec.Extensions {
-					if !hasH2 {
-						if _, isALPS := ext.(*utls.ApplicationSettingsExtension); isALPS {
-							continue
+				if ks, ok := ext.(*utls.KeyShareExtension); ok {
+					compactShares := make([]utls.KeyShare, 0, len(ks.KeyShares))
+					hasX25519 := false
+					for _, share := range ks.KeyShares {
+						switch share.Group {
+						case utls.GREASE_PLACEHOLDER, utls.CurveP256, utls.CurveP384:
+							compactShares = append(compactShares, share)
+						case utls.X25519:
+							compactShares = append(compactShares, share)
+							hasX25519 = true
 						}
 					}
+					if !hasX25519 {
+						compactShares = append(compactShares, utls.KeyShare{Group: utls.X25519})
+					}
+					ks.KeyShares = compactShares
+				}
+				if sc, ok := ext.(*utls.SupportedCurvesExtension); ok {
+					compactCurves := make([]utls.CurveID, 0, len(sc.Curves))
+					hasX25519 := false
+					for _, cid := range sc.Curves {
+						switch cid {
+						case utls.GREASE_PLACEHOLDER, utls.CurveP256, utls.CurveP384, utls.CurveP521:
+							compactCurves = append(compactCurves, cid)
+						case utls.X25519:
+							compactCurves = append(compactCurves, cid)
+							hasX25519 = true
+						}
+					}
+					if !hasX25519 {
+						compactCurves = append(compactCurves, utls.X25519)
+					}
+					sc.Curves = compactCurves
+				}
+				if len(nextProtos) > 0 {
 					if alpn, ok := ext.(*utls.ALPNExtension); ok {
 						alpn.AlpnProtocols = nextProtos
 						alpnSet = true
 					}
-					filtered = append(filtered, ext)
 				}
-				if !alpnSet {
-					filtered = append(filtered, &utls.ALPNExtension{AlpnProtocols: nextProtos})
-				}
-				spec.Extensions = filtered
+				filtered = append(filtered, ext)
 			}
+			if len(nextProtos) > 0 && !alpnSet {
+				filtered = append(filtered, &utls.ALPNExtension{AlpnProtocols: nextProtos})
+			}
+			spec.Extensions = filtered
 			uConn = utls.UClient(rawConn, uCfg, utls.HelloCustom)
 			if err := uConn.ApplyPreset(&spec); err != nil {
 				uConn = utls.UClient(rawConn, uCfg, utls.HelloRandomizedALPN)
@@ -315,11 +350,70 @@ func (f *tlsRecordFragmentConn) Write(p []byte) (int, error) {
 	return n1 + n2, err
 }
 
+type tlsAdaptiveState struct {
+	mu        sync.Mutex
+	failCount int
+	sticky    int // -1 = none, 0 = requested, 1 = no-fragment uTLS, 2 = stdlib TLS
+	stickyAt  time.Time
+}
+
+var tlsAdaptiveMap sync.Map
+
+func getTLSAdaptiveState(key string) *tlsAdaptiveState {
+	v, _ := tlsAdaptiveMap.LoadOrStore(key, &tlsAdaptiveState{sticky: -1})
+	return v.(*tlsAdaptiveState)
+}
+
 func DialUTLSFragmented(ctx context.Context, rawConn net.Conn, sni, fingerprint string, nextProtos []string, fragment bool) (net.Conn, error) {
-	if !fragment {
-		return DialUTLS(ctx, rawConn, sni, fingerprint, nextProtos)
+	remoteKey := sni
+	if rawConn != nil && rawConn.RemoteAddr() != nil {
+		remoteKey = rawConn.RemoteAddr().String() + "|" + sni
 	}
-	return DialUTLS(ctx, &tlsRecordFragmentConn{Conn: rawConn}, sni, fingerprint, nextProtos)
+	st := getTLSAdaptiveState(remoteKey)
+	st.mu.Lock()
+	mode := 0
+	if st.sticky >= 0 && time.Since(st.stickyAt) < 10*time.Minute {
+		mode = st.sticky
+	} else {
+		if st.sticky >= 0 {
+			st.sticky = -1
+		}
+		if fragment {
+			mode = st.failCount % 3
+		} else if st.failCount%2 == 1 {
+			mode = 2
+		}
+	}
+	st.mu.Unlock()
+
+	var conn net.Conn
+	var err error
+	switch mode {
+	case 0:
+		if fragment {
+			conn, err = DialUTLS(ctx, &tlsRecordFragmentConn{Conn: rawConn}, sni, fingerprint, nextProtos)
+		} else {
+			conn, err = DialUTLS(ctx, rawConn, sni, fingerprint, nextProtos)
+		}
+	case 1:
+		conn, err = DialUTLS(ctx, rawConn, sni, fingerprint, nextProtos)
+	default:
+		conn, err = DialUTLS(ctx, rawConn, sni, "stdlib", nextProtos)
+	}
+
+	st.mu.Lock()
+	if err == nil {
+		st.failCount = 0
+		st.sticky = mode
+		st.stickyAt = time.Now()
+	} else {
+		st.failCount++
+		if st.sticky == mode {
+			st.sticky = -1
+		}
+	}
+	st.mu.Unlock()
+	return conn, err
 }
 
 

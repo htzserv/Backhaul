@@ -154,7 +154,11 @@ func (c *StreamClientTransport) channelDialer() {
 			conn, err := c.config.DialFn(c.ctx, true)
 			if err != nil {
 				c.logger.Errorf("%s channel dialer: %v", c.modeLabel(), err)
-				time.Sleep(c.config.RetryInterval)
+				select {
+				case <-c.ctx.Done():
+					return
+				case <-time.After(c.config.RetryInterval):
+				}
 				continue
 			}
 

@@ -27,7 +27,7 @@ jobs:
         id: build
         run: |
           VER=$(sed -nE 's/.*const version = "([^"]*)".*/\1/p' main.go | head -n1)
-          [ -n "$VER" ] || VER="v1.3.0"
+          [ -n "$VER" ] || VER="v1.3.1"
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
           go mod tidy
           go vet ./...
@@ -36,8 +36,14 @@ jobs:
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/bh-linux-amd64 .
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/bh-linux-arm64 .
           cp dist/bh-linux-amd64 dist/bh
+          mkdir -p dist/pkg_amd64 dist/pkg_arm64
+          cp dist/bh-linux-amd64 dist/pkg_amd64/backhaul
+          cp dist/bh-linux-arm64 dist/pkg_arm64/backhaul
+          tar -czf dist/backhaul_linux_amd64.tar.gz -C dist/pkg_amd64 backhaul
+          tar -czf dist/backhaul_linux_arm64.tar.gz -C dist/pkg_arm64 backhaul
+          rm -rf dist/pkg_amd64 dist/pkg_arm64
           cd dist
-          for f in bh bh-linux-amd64 bh-linux-arm64; do
+          for f in bh bh-linux-amd64 bh-linux-arm64 backhaul_linux_amd64.tar.gz backhaul_linux_arm64.tar.gz; do
             sha256sum "$f" > "${f}.sha256"
           done
           ls -lh
@@ -53,7 +59,7 @@ jobs:
           else
             gh release create "$TAG" --title "Backhaul ${TAG} (MControl Custom)" --generate-notes --latest
           fi
-          for f in dist/bh dist/bh.sha256 dist/bh-linux-amd64 dist/bh-linux-amd64.sha256 dist/bh-linux-arm64 dist/bh-linux-arm64.sha256; do
+          for f in dist/bh dist/bh.sha256 dist/bh-linux-amd64 dist/bh-linux-amd64.sha256 dist/bh-linux-arm64 dist/bh-linux-arm64.sha256 dist/backhaul_linux_amd64.tar.gz dist/backhaul_linux_amd64.tar.gz.sha256 dist/backhaul_linux_arm64.tar.gz dist/backhaul_linux_arm64.tar.gz.sha256; do
             ok=0
             for attempt in 1 2 3; do
               if gh release upload "$TAG" "$f" --clobber; then ok=1; break; fi
