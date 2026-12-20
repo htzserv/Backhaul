@@ -85,7 +85,7 @@ func attemptTcpDialer(
 			return sockErr
 		},
 		Timeout:         timeout,
-		KeepAliveConfig: net.KeepAliveConfig{Enable: true, Interval: keepAlive, Count: 9, Idle: 0},
+		KeepAliveConfig: net.KeepAliveConfig{Enable: true, Interval: keepAlive, Count: 9, Idle: keepAlive},
 		LocalAddr:       localTCPAddr,
 	}
 
