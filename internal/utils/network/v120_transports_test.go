@@ -39,7 +39,7 @@ func TestObfsConnRoundTrip(t *testing.T) {
 func TestGRPCFrameRoundTrip(t *testing.T) {
 	var buf bytes.Buffer
 	want := []byte("hello-grpc-tunnel-stream-v1.2.0")
-	if err := writeGRPCFrame(&buf, want); err != nil {
+	if err := writeGRPCFrame(&buf, want, nil); err != nil {
 		t.Fatalf("writeGRPCFrame failed: %v", err)
 	}
 	fr := &grpcFrameReader{r: &buf}
