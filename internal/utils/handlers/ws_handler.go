@@ -13,16 +13,11 @@ import (
 
 // WSConnectionHandler handles bidirectional data transfer between a WebSocket and a TCP connection
 func WSConnectionHandler(ctx context.Context, wsConn *websocket.Conn, tcpConn net.Conn, logger *logrus.Logger, usage *web.Usage, remotePort int, sniffer bool) {
-	stopWatch := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = wsConn.Close()
-			_ = tcpConn.Close()
-		case <-stopWatch:
-		}
-	}()
-	defer close(stopWatch)
+	stopWatch := context.AfterFunc(ctx, func() {
+		_ = wsConn.Close()
+		_ = tcpConn.Close()
+	})
+	defer stopWatch()
 
 	done := make(chan struct{})
 	go func() {
@@ -35,8 +30,12 @@ func WSConnectionHandler(ctx context.Context, wsConn *websocket.Conn, tcpConn ne
 }
 
 func transferWebSocketToTCP(ctx context.Context, wsConn *websocket.Conn, tcpConn net.Conn, logger *logrus.Logger, usage *web.Usage, remotePort int, sniffer bool) {
+	bufPtr := copyBufPool.Get().(*[]byte)
+	buf := *bufPtr
+	defer copyBufPool.Put(bufPtr)
+
 	for {
-		messageType, message, err := wsConn.ReadMessage()
+		messageType, reader, err := wsConn.NextReader()
 		if err != nil {
 			if errors.Is(err, websocket.ErrCloseSent) || errors.Is(err, io.EOF) {
 				logger.Trace("WebSocket reader stream closed or EOF received")
@@ -48,28 +47,47 @@ func transferWebSocketToTCP(ctx context.Context, wsConn *websocket.Conn, tcpConn
 			return
 		}
 
-		if messageType == websocket.TextMessage || messageType == websocket.BinaryMessage {
-			if lim := globalLimiter.Load(); lim != nil {
-				if err := lim.wait(ctx, len(message)); err != nil {
-					_ = wsConn.Close()
-					_ = tcpConn.Close()
-					return
+		if messageType != websocket.TextMessage && messageType != websocket.BinaryMessage {
+			_, _ = io.CopyBuffer(io.Discard, reader, buf)
+			continue
+		}
+
+		for {
+			n, rerr := reader.Read(buf)
+			if n > 0 {
+				if lim := globalLimiter.Load(); lim != nil {
+					if err := lim.wait(ctx, n); err != nil {
+						_ = wsConn.Close()
+						_ = tcpConn.Close()
+						return
+					}
+				}
+				totalWritten := 0
+				for totalWritten < n {
+					w, werr := tcpConn.Write(buf[totalWritten:n])
+					if werr != nil {
+						logger.Trace("unable to write to the TCP connection: ", werr)
+						_ = wsConn.Close()
+						_ = tcpConn.Close()
+						return
+					}
+					totalWritten += w
+				}
+				if logger.IsLevelEnabled(logrus.TraceLevel) {
+					logger.Tracef("transferred data from WebSocket to TCP: %d bytes", totalWritten)
+				}
+				if sniffer && usage != nil {
+					usage.AddOrUpdatePort(remotePort, uint64(totalWritten))
 				}
 			}
-			totalWritten := 0
-			for totalWritten < len(message) {
-				w, err := tcpConn.Write(message[totalWritten:])
-				if err != nil {
-					logger.Trace("unable to write to the TCP connection: ", err)
-					_ = wsConn.Close()
-					_ = tcpConn.Close()
-					return
+			if rerr != nil {
+				if errors.Is(rerr, io.EOF) {
+					break
 				}
-				totalWritten += w
-			}
-			logger.Tracef("transferred data from WebSocket to TCP: %d bytes", totalWritten)
-			if sniffer && usage != nil {
-				usage.AddOrUpdatePort(remotePort, uint64(totalWritten))
+				logger.Trace("unable to read from the WebSocket stream: ", rerr)
+				_ = wsConn.Close()
+				_ = tcpConn.Close()
+				return
 			}
 		}
 	}

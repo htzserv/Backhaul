@@ -72,8 +72,9 @@ func (tb *tokenBucket) wait(ctx context.Context, n int) error {
 			tb.mu.Unlock()
 			return nil
 		}
+		// Reserve deficit debt so concurrent callers stagger cleanly instead of bypassing the ceiling.
 		deficit := need - tb.tokens
-		tb.tokens = 0
+		tb.tokens -= need
 		waitDur := time.Duration((deficit / tb.bytesPerSec) * float64(time.Second))
 		tb.mu.Unlock()
 
@@ -141,16 +142,11 @@ func TCPConnectionHandler(ctx context.Context, proxyProtocol bool, from net.Conn
 		}
 	}
 
-	stopWatch := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = from.Close()
-			_ = to.Close()
-		case <-stopWatch:
-		}
-	}()
-	defer close(stopWatch)
+	stopWatch := context.AfterFunc(ctx, func() {
+		_ = from.Close()
+		_ = to.Close()
+	})
+	defer stopWatch()
 
 	done := make(chan struct{})
 	go func() {

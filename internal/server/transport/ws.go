@@ -2,6 +2,7 @@ package transport
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/musix/backhaul/config"
@@ -101,6 +103,28 @@ func (s *WsTransport) Restart() {
 	ctx, cancel := context.WithCancel(s.parentctx)
 	s.ctx = ctx
 	s.cancel = cancel
+	for {
+		select {
+		case tc := <-s.tunnelChannel:
+			if tc.conn != nil {
+				_ = tc.conn.Close()
+			}
+		default:
+			goto drainedTunWS
+		}
+	}
+drainedTunWS:
+	for {
+		select {
+		case lc := <-s.localChannel:
+			if lc.conn != nil {
+				_ = lc.conn.Close()
+			}
+		default:
+			goto drainedLocWS
+		}
+	}
+drainedLocWS:
 	s.tunnelChannel = make(chan TunnelChannel, s.config.ChannelSize)
 	s.localChannel = make(chan LocalTCPConn, s.config.ChannelSize)
 	s.reqNewConnChan = make(chan struct{}, s.config.ChannelSize)
@@ -142,7 +166,11 @@ func (s *WsTransport) channelHandler() {
 				if len(msg) == 0 {
 					continue
 				}
-				messageChan <- msg[0]
+				select {
+				case messageChan <- msg[0]:
+				case <-s.ctx.Done():
+					return
+				}
 			}
 		}
 	}()
@@ -184,13 +212,15 @@ func (s *WsTransport) tunnelListener() {
 	upgrader := websocket.Upgrader{
 		ReadBufferSize:   32 * 1024,
 		WriteBufferSize:  32 * 1024,
+		WriteBufferPool:  &sync.Pool{},
 		HandshakeTimeout: 30 * time.Second,
 		CheckOrigin:      func(r *http.Request) bool { return true },
 	}
 
 	server := &http.Server{
-		Addr:        addr,
-		IdleTimeout: 0,
+		Addr:              addr,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       0,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Header.Get("Authorization") != fmt.Sprintf("Bearer %v", s.config.Token) {
 				http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -225,9 +255,10 @@ func (s *WsTransport) tunnelListener() {
 				s.usageMonitor.SetStatus(fmt.Sprintf("Connected (%s)", s.config.Mode))
 			} else if strings.HasPrefix(r.URL.Path, "/tunnel") {
 				wsConn := TunnelChannel{
-					conn: conn,
-					ping: make(chan struct{}),
-					mu:   &sync.Mutex{},
+					conn:    conn,
+					ping:    make(chan struct{}),
+					mu:      &sync.Mutex{},
+					claimed: &atomic.Bool{},
 				}
 				select {
 				case s.tunnelChannel <- wsConn:
@@ -367,6 +398,10 @@ func (s *WsTransport) localListener(localAddr, remoteAddr string) {
 			default:
 				conn, err := portListener.Accept()
 				if err != nil {
+					if errors.Is(err, net.ErrClosed) || s.ctx.Err() != nil {
+						return
+					}
+					time.Sleep(10 * time.Millisecond)
 					continue
 				}
 				if tcpConn, ok := conn.(*net.TCPConn); ok {
@@ -398,17 +433,30 @@ func (s *WsTransport) handleLoop() {
 		case localConn := <-s.localChannel:
 		loop:
 			for {
-				if time.Now().UnixMilli()-localConn.timeCreated > 3000 {
+				remaining := 3000 - (time.Now().UnixMilli() - localConn.timeCreated)
+				if remaining <= 0 {
 					localConn.conn.Close()
 					break loop
 				}
+				waitTimer := time.NewTimer(time.Duration(remaining) * time.Millisecond)
 				select {
 				case <-s.ctx.Done():
+					waitTimer.Stop()
+					localConn.conn.Close()
 					return
+				case <-waitTimer.C:
+					localConn.conn.Close()
+					break loop
 				case tunnelConnection := <-s.tunnelChannel:
-					close(tunnelConnection.ping)
+					waitTimer.Stop()
 					tunnelConnection.mu.Lock()
+					if tunnelConnection.claimed != nil {
+						tunnelConnection.claimed.Store(true)
+					}
+					close(tunnelConnection.ping)
+					_ = tunnelConnection.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 					err := tunnelConnection.conn.WriteMessage(websocket.TextMessage, []byte(localConn.remoteAddr))
+					_ = tunnelConnection.conn.SetWriteDeadline(time.Time{})
 					tunnelConnection.mu.Unlock()
 					if err != nil {
 						tunnelConnection.conn.Close()
@@ -437,11 +485,17 @@ func (s *WsTransport) keepAlive(conn *TunnelChannel) {
 			if !conn.mu.TryLock() {
 				return
 			}
+			if conn.claimed != nil && conn.claimed.Load() {
+				conn.mu.Unlock()
+				return
+			}
+			_ = conn.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 			if err := conn.conn.WriteMessage(websocket.BinaryMessage, []byte{utils.SG_Ping}); err != nil {
 				conn.mu.Unlock()
 				conn.conn.Close()
 				return
 			}
+			_ = conn.conn.SetWriteDeadline(time.Time{})
 			conn.mu.Unlock()
 		}
 	}

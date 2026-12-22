@@ -12,8 +12,10 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/net/http2"
@@ -26,13 +28,22 @@ type grpcDummyAddr string
 func (a grpcDummyAddr) Network() string { return "grpc" }
 func (a grpcDummyAddr) String() string  { return string(a) }
 
-func writeGRPCFrame(w io.Writer, p []byte) error {
+func writeGRPCFrame(w io.Writer, p []byte, scratch *[]byte) error {
 	for len(p) > 0 {
 		chunk := p
 		if len(chunk) > grpcMaxFrameSize {
 			chunk = chunk[:grpcMaxFrameSize]
 		}
-		buf := make([]byte, 5+len(chunk))
+		need := 5 + len(chunk)
+		var buf []byte
+		if scratch != nil {
+			if cap(*scratch) < need {
+				*scratch = make([]byte, need)
+			}
+			buf = (*scratch)[:need]
+		} else {
+			buf = make([]byte, need)
+		}
 		buf[0] = 0x00
 		binary.BigEndian.PutUint32(buf[1:5], uint32(len(chunk)))
 		copy(buf[5:], chunk)
@@ -45,8 +56,9 @@ func writeGRPCFrame(w io.Writer, p []byte) error {
 }
 
 type grpcFrameReader struct {
-	r   io.Reader
-	buf []byte
+	r     io.Reader
+	buf   []byte
+	frame []byte
 }
 
 func (g *grpcFrameReader) Read(p []byte) (int, error) {
@@ -55,55 +67,81 @@ func (g *grpcFrameReader) Read(p []byte) (int, error) {
 		g.buf = g.buf[n:]
 		return n, nil
 	}
-	var hdr [5]byte
-	if _, err := io.ReadFull(g.r, hdr[:]); err != nil {
-		return 0, err
+	for {
+		var hdr [5]byte
+		if _, err := io.ReadFull(g.r, hdr[:]); err != nil {
+			return 0, err
+		}
+		msgLen := int(binary.BigEndian.Uint32(hdr[1:5]))
+		if msgLen == 0 {
+			continue
+		}
+		if msgLen > 4*1024*1024 {
+			return 0, fmt.Errorf("grpc: frame too large (%d)", msgLen)
+		}
+		if cap(g.frame) < msgLen {
+			g.frame = make([]byte, msgLen)
+		}
+		frame := g.frame[:msgLen]
+		if _, err := io.ReadFull(g.r, frame); err != nil {
+			return 0, err
+		}
+		n := copy(p, frame)
+		if n < len(frame) {
+			g.buf = append(g.buf[:0], frame[n:]...)
+		}
+		return n, nil
 	}
-	msgLen := int(binary.BigEndian.Uint32(hdr[1:5]))
-	if msgLen == 0 {
-		return 0, nil
-	}
-	if msgLen > 4*1024*1024 {
-		return 0, fmt.Errorf("grpc: frame too large (%d)", msgLen)
-	}
-	frame := make([]byte, msgLen)
-	if _, err := io.ReadFull(g.r, frame); err != nil {
-		return 0, err
-	}
-	n := copy(p, frame)
-	if n < len(frame) {
-		g.buf = append(g.buf[:0], frame[n:]...)
-	}
-	return n, nil
 }
 
 type grpcServerStreamConn struct {
-	readMu     sync.Mutex
-	fr         grpcFrameReader
-	body       io.ReadCloser
-	writeMu    sync.Mutex
-	w          http.ResponseWriter
-	flusher    http.Flusher
-	closed     bool
-	closeOnce  sync.Once
-	closeCh    chan struct{}
-	localAddr  net.Addr
-	remoteAddr net.Addr
+	readMu       sync.Mutex
+	fr           grpcFrameReader
+	body         io.ReadCloser
+	writeMu      sync.Mutex
+	wBuf         []byte
+	w            http.ResponseWriter
+	flusher      http.Flusher
+	closed       bool
+	closeOnce    sync.Once
+	closeCh      chan struct{}
+	localAddr    net.Addr
+	remoteAddr   net.Addr
+	deadlineMu   sync.Mutex
+	readTimer    *time.Timer
+	readGen      uint64
+	readTimedOut atomic.Bool
+	writeTimer   *time.Timer
+	writeGen     uint64
+	writeTimed   atomic.Bool
 }
 
 func (c *grpcServerStreamConn) Read(p []byte) (int, error) {
 	c.readMu.Lock()
 	defer c.readMu.Unlock()
-	return c.fr.Read(p)
+	if c.readTimedOut.Load() {
+		return 0, os.ErrDeadlineExceeded
+	}
+	n, err := c.fr.Read(p)
+	if c.readTimedOut.Load() {
+		return n, os.ErrDeadlineExceeded
+	}
+	return n, err
 }
 
 func (c *grpcServerStreamConn) Write(p []byte) (int, error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	if c.writeTimed.Load() {
+		return 0, os.ErrDeadlineExceeded
+	}
 	if c.closed {
 		return 0, net.ErrClosed
 	}
-	if err := writeGRPCFrame(c.w, p); err != nil {
+	if err := writeGRPCFrame(c.w, p, &c.wBuf); err != nil {
+		if c.writeTimed.Load() {
+			return 0, os.ErrDeadlineExceeded
+		}
 		return 0, err
 	}
 	c.flusher.Flush()
@@ -111,21 +149,96 @@ func (c *grpcServerStreamConn) Write(p []byte) (int, error) {
 }
 
 func (c *grpcServerStreamConn) Close() error {
+	c.deadlineMu.Lock()
+	c.readGen++
+	if c.readTimer != nil {
+		c.readTimer.Stop()
+		c.readTimer = nil
+	}
+	c.writeGen++
+	if c.writeTimer != nil {
+		c.writeTimer.Stop()
+		c.writeTimer = nil
+	}
+	c.deadlineMu.Unlock()
 	c.writeMu.Lock()
 	c.closed = true
 	c.writeMu.Unlock()
 	c.closeOnce.Do(func() {
-		close(c.closeCh)
 		_ = c.body.Close()
+		close(c.closeCh)
 	})
 	return nil
 }
 
-func (c *grpcServerStreamConn) LocalAddr() net.Addr                { return c.localAddr }
-func (c *grpcServerStreamConn) RemoteAddr() net.Addr               { return c.remoteAddr }
-func (c *grpcServerStreamConn) SetDeadline(t time.Time) error      { return nil }
-func (c *grpcServerStreamConn) SetReadDeadline(t time.Time) error  { return nil }
-func (c *grpcServerStreamConn) SetWriteDeadline(t time.Time) error { return nil }
+func (c *grpcServerStreamConn) LocalAddr() net.Addr  { return c.localAddr }
+func (c *grpcServerStreamConn) RemoteAddr() net.Addr { return c.remoteAddr }
+func (c *grpcServerStreamConn) SetDeadline(t time.Time) error {
+	_ = c.SetReadDeadline(t)
+	return c.SetWriteDeadline(t)
+}
+func (c *grpcServerStreamConn) SetReadDeadline(t time.Time) error {
+	c.deadlineMu.Lock()
+	defer c.deadlineMu.Unlock()
+	c.readGen++
+	gen := c.readGen
+	if c.readTimer != nil {
+		c.readTimer.Stop()
+		c.readTimer = nil
+	}
+	c.readTimedOut.Store(false)
+	if t.IsZero() {
+		return nil
+	}
+	d := time.Until(t)
+	if d <= 0 {
+		c.readTimedOut.Store(true)
+		_ = c.body.Close()
+		return nil
+	}
+	c.readTimer = time.AfterFunc(d, func() {
+		c.deadlineMu.Lock()
+		if c.readGen != gen {
+			c.deadlineMu.Unlock()
+			return
+		}
+		c.readTimedOut.Store(true)
+		c.deadlineMu.Unlock()
+		_ = c.body.Close()
+	})
+	return nil
+}
+func (c *grpcServerStreamConn) SetWriteDeadline(t time.Time) error {
+	c.deadlineMu.Lock()
+	defer c.deadlineMu.Unlock()
+	c.writeGen++
+	gen := c.writeGen
+	if c.writeTimer != nil {
+		c.writeTimer.Stop()
+		c.writeTimer = nil
+	}
+	c.writeTimed.Store(false)
+	if t.IsZero() {
+		return nil
+	}
+	d := time.Until(t)
+	if d <= 0 {
+		c.writeTimed.Store(true)
+		_ = c.Close()
+		return nil
+	}
+	c.writeTimer = time.AfterFunc(d, func() {
+		c.deadlineMu.Lock()
+		if c.writeGen != gen {
+			c.deadlineMu.Unlock()
+			return
+		}
+		c.writeTimed.Store(true)
+		c.deadlineMu.Unlock()
+		_ = c.Close()
+	})
+	return nil
+}
 
 type GRPCServerConfig struct {
 	ServiceName  string
@@ -268,32 +381,65 @@ func (gl *GRPCListener) Addr() net.Addr {
 }
 
 type grpcClientStreamConn struct {
-	readMu     sync.Mutex
-	fr         grpcFrameReader
-	respBody   io.ReadCloser
-	writeMu    sync.Mutex
-	pw         *io.PipeWriter
-	cancel     context.CancelFunc
-	localAddr  net.Addr
-	remoteAddr net.Addr
+	readMu       sync.Mutex
+	fr           grpcFrameReader
+	respBody     io.ReadCloser
+	writeMu      sync.Mutex
+	wBuf         []byte
+	pw           *io.PipeWriter
+	cancel       context.CancelFunc
+	localAddr    net.Addr
+	remoteAddr   net.Addr
+	deadlineMu   sync.Mutex
+	readTimer    *time.Timer
+	readGen      uint64
+	readTimedOut atomic.Bool
+	writeTimer   *time.Timer
+	writeGen     uint64
+	writeTimed   atomic.Bool
 }
 
 func (c *grpcClientStreamConn) Read(p []byte) (int, error) {
 	c.readMu.Lock()
 	defer c.readMu.Unlock()
-	return c.fr.Read(p)
+	if c.readTimedOut.Load() {
+		return 0, os.ErrDeadlineExceeded
+	}
+	n, err := c.fr.Read(p)
+	if c.readTimedOut.Load() {
+		return n, os.ErrDeadlineExceeded
+	}
+	return n, err
 }
 
 func (c *grpcClientStreamConn) Write(p []byte) (int, error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	if err := writeGRPCFrame(c.pw, p); err != nil {
+	if c.writeTimed.Load() {
+		return 0, os.ErrDeadlineExceeded
+	}
+	if err := writeGRPCFrame(c.pw, p, &c.wBuf); err != nil {
+		if c.writeTimed.Load() {
+			return 0, os.ErrDeadlineExceeded
+		}
 		return 0, err
 	}
 	return len(p), nil
 }
 
 func (c *grpcClientStreamConn) Close() error {
+	c.deadlineMu.Lock()
+	c.readGen++
+	if c.readTimer != nil {
+		c.readTimer.Stop()
+		c.readTimer = nil
+	}
+	c.writeGen++
+	if c.writeTimer != nil {
+		c.writeTimer.Stop()
+		c.writeTimer = nil
+	}
+	c.deadlineMu.Unlock()
 	_ = c.pw.Close()
 	if c.cancel != nil {
 		c.cancel()
@@ -304,11 +450,78 @@ func (c *grpcClientStreamConn) Close() error {
 	return nil
 }
 
-func (c *grpcClientStreamConn) LocalAddr() net.Addr                { return c.localAddr }
-func (c *grpcClientStreamConn) RemoteAddr() net.Addr               { return c.remoteAddr }
-func (c *grpcClientStreamConn) SetDeadline(t time.Time) error      { return nil }
-func (c *grpcClientStreamConn) SetReadDeadline(t time.Time) error  { return nil }
-func (c *grpcClientStreamConn) SetWriteDeadline(t time.Time) error { return nil }
+func (c *grpcClientStreamConn) LocalAddr() net.Addr  { return c.localAddr }
+func (c *grpcClientStreamConn) RemoteAddr() net.Addr { return c.remoteAddr }
+func (c *grpcClientStreamConn) SetDeadline(t time.Time) error {
+	_ = c.SetReadDeadline(t)
+	return c.SetWriteDeadline(t)
+}
+func (c *grpcClientStreamConn) SetReadDeadline(t time.Time) error {
+	c.deadlineMu.Lock()
+	defer c.deadlineMu.Unlock()
+	c.readGen++
+	gen := c.readGen
+	if c.readTimer != nil {
+		c.readTimer.Stop()
+		c.readTimer = nil
+	}
+	c.readTimedOut.Store(false)
+	if t.IsZero() {
+		return nil
+	}
+	d := time.Until(t)
+	if d <= 0 {
+		c.readTimedOut.Store(true)
+		if c.respBody != nil {
+			_ = c.respBody.Close()
+		}
+		return nil
+	}
+	c.readTimer = time.AfterFunc(d, func() {
+		c.deadlineMu.Lock()
+		if c.readGen != gen {
+			c.deadlineMu.Unlock()
+			return
+		}
+		c.readTimedOut.Store(true)
+		c.deadlineMu.Unlock()
+		if c.respBody != nil {
+			_ = c.respBody.Close()
+		}
+	})
+	return nil
+}
+func (c *grpcClientStreamConn) SetWriteDeadline(t time.Time) error {
+	c.deadlineMu.Lock()
+	defer c.deadlineMu.Unlock()
+	c.writeGen++
+	gen := c.writeGen
+	if c.writeTimer != nil {
+		c.writeTimer.Stop()
+		c.writeTimer = nil
+	}
+	c.writeTimed.Store(false)
+	if t.IsZero() {
+		return nil
+	}
+	d := time.Until(t)
+	if d <= 0 {
+		c.writeTimed.Store(true)
+		_ = c.pw.CloseWithError(os.ErrDeadlineExceeded)
+		return nil
+	}
+	c.writeTimer = time.AfterFunc(d, func() {
+		c.deadlineMu.Lock()
+		if c.writeGen != gen {
+			c.deadlineMu.Unlock()
+			return
+		}
+		c.writeTimed.Store(true)
+		c.deadlineMu.Unlock()
+		_ = c.pw.CloseWithError(os.ErrDeadlineExceeded)
+	})
+	return nil
+}
 
 type GRPCClientConfig struct {
 	RemoteAddr      string
@@ -406,6 +619,7 @@ func (g *GRPCClient) Dial(ctx context.Context) (net.Conn, error) {
 		req.Header.Set("X-Grpc-Token", g.cfg.Token)
 	}
 
+	var abandoned atomic.Bool
 	type respRes struct {
 		resp *http.Response
 		err  error
@@ -413,6 +627,12 @@ func (g *GRPCClient) Dial(ctx context.Context) (net.Conn, error) {
 	resCh := make(chan respRes, 1)
 	go func() {
 		resp, err := g.tr.RoundTrip(req)
+		if abandoned.Load() {
+			if resp != nil && resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+			return
+		}
 		resCh <- respRes{resp, err}
 	}()
 
@@ -425,12 +645,28 @@ func (g *GRPCClient) Dial(ctx context.Context) (net.Conn, error) {
 
 	select {
 	case <-ctx.Done():
+		abandoned.Store(true)
 		streamCancel()
 		_ = pw.Close()
+		select {
+		case res := <-resCh:
+			if res.resp != nil && res.resp.Body != nil {
+				_ = res.resp.Body.Close()
+			}
+		default:
+		}
 		return nil, ctx.Err()
 	case <-timer.C:
+		abandoned.Store(true)
 		streamCancel()
 		_ = pw.Close()
+		select {
+		case res := <-resCh:
+			if res.resp != nil && res.resp.Body != nil {
+				_ = res.resp.Body.Close()
+			}
+		default:
+		}
 		return nil, errors.New("grpc: dial timed out")
 	case res := <-resCh:
 		if res.err != nil {

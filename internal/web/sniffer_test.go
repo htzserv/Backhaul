@@ -29,7 +29,7 @@ func TestUsageHeartbeatMetricsAndHealth(t *testing.T) {
 	reqH := httptest.NewRequest(http.MethodGet, "/health", nil)
 	recH := httptest.NewRecorder()
 	u.handleHealth(recH, reqH)
-	if recH.Code != http.StatusOK || !strings.Contains(recH.Body.String(), `"rtt_ms"`) || !strings.Contains(recH.Body.String(), `"v1.3.3"`) {
+	if recH.Code != http.StatusOK || !strings.Contains(recH.Body.String(), `"rtt_ms"`) || !strings.Contains(recH.Body.String(), `"v1.3.4"`) {
 		t.Fatalf("unexpected /health response (%d): %s", recH.Code, recH.Body.String())
 	}
 
@@ -37,7 +37,7 @@ func TestUsageHeartbeatMetricsAndHealth(t *testing.T) {
 	recM := httptest.NewRecorder()
 	u.handleMetrics(recM, reqM)
 	bodyM := recM.Body.String()
-	if recM.Code != http.StatusOK || !strings.Contains(bodyM, `backhaul_info{version="v1.3.3"} 1`) || !strings.Contains(bodyM, "backhaul_rtt_ms") {
+	if recM.Code != http.StatusOK || !strings.Contains(bodyM, `backhaul_info{version="v1.3.4"} 1`) || !strings.Contains(bodyM, "backhaul_rtt_ms") {
 		t.Fatalf("unexpected /metrics response (%d): %s", recM.Code, bodyM)
 	}
 }

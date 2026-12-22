@@ -40,6 +40,7 @@ func (c *Client) startFailover() {
 		childCfg.Transport = tr
 		childCfg.RemoteAddr = net.JoinHostPort(remHost, strconv.Itoa(basePort+idx))
 		childCfg.WebPort = 0
+		childCfg.Sniffer = false
 		childCfg.PPROF = false
 		childCfg.GameMode = false
 

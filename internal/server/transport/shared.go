@@ -3,14 +3,16 @@ package transport
 import (
 	"net"
 	"sync"
+	"sync/atomic"
 
 	"github.com/gorilla/websocket"
 )
 
 type TunnelChannel struct { // for websocket
-	conn *websocket.Conn
-	ping chan struct{}
-	mu   *sync.Mutex
+	conn    *websocket.Conn
+	ping    chan struct{}
+	mu      *sync.Mutex
+	claimed *atomic.Bool
 }
 
 type LocalTCPConn struct {
@@ -25,7 +27,7 @@ type LocalAcceptUDPConn struct {
 	remoteAddr  string
 	listener    *net.UDPConn
 	clientAddr  *net.UDPAddr
-	IsCongested bool // for congested tcp connection
+	IsCongested atomic.Bool // for congested tcp connection
 }
 
 type LocalUDPConn struct {

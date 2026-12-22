@@ -88,7 +88,7 @@ func startGenericUDPListener(
 								rtt = v
 							}
 						}
-						go UDPConnectionHandler(localConn, tunnelConn, logger, usage, handlers.LocalPortOf(localConn.listener), sniffer, rtt, &activeConnections, mu)
+						go UDPConnectionHandler(ctx, localConn, tunnelConn, logger, usage, handlers.LocalPortOf(localConn.listener), sniffer, rtt, &activeConnections, mu)
 						break loop
 					}
 				}
@@ -118,7 +118,7 @@ func startGenericUDPListener(
 				key := addr.String()
 				mu.Lock()
 				if existingConn, exists := activeConnections[key]; exists {
-					if !existingConn.IsCongested {
+					if !existingConn.IsCongested.Load() {
 						select {
 						case existingConn.payload <- append([]byte(nil), buf[:n]...):
 						default:
@@ -128,28 +128,33 @@ func startGenericUDPListener(
 						continue
 					}
 				}
-				payloadChan := make(chan []byte, 4096)
-				newUDPConn := LocalAcceptUDPConn{
+				if len(activeConnections) >= 4096 {
+					mu.Unlock()
+					continue
+				}
+				payloadChan := make(chan []byte, 512)
+				payloadChan <- append([]byte(nil), buf[:n]...)
+				newUDPConn := &LocalAcceptUDPConn{
 					timeCreated: time.Now().UnixNano(),
 					payload:     payloadChan,
 					remoteAddr:  remoteAddr,
 					listener:    listener,
 					clientAddr:  addr,
-					IsCongested: false,
 				}
-				activeConnections[key] = &newUDPConn
+				activeConnections[key] = newUDPConn
 				mu.Unlock()
 
 				select {
-				case udpChan <- &newUDPConn:
-					payloadChan <- append([]byte(nil), buf[:n]...)
+				case udpChan <- newUDPConn:
 					select {
 					case reqNewConnChan <- struct{}{}:
 					default:
 					}
 				default:
 					mu.Lock()
-					delete(activeConnections, key)
+					if cur, ok := activeConnections[key]; ok && cur == newUDPConn {
+						delete(activeConnections, key)
+					}
 					mu.Unlock()
 					logger.Warn("UDP channel is full, dropping packet.")
 				}
@@ -166,20 +171,31 @@ func (s *TcpTransport) udpListener(localAddr string, remoteAddr string) {
 	startGenericUDPListener(s.ctx, localAddr, remoteAddr, s.config.ChannelSize, s.tunnelChannel, s.reqNewConnChan, s.logger, s.usageMonitor, s.config.Sniffer, &rtt)
 }
 
-func UDPConnectionHandler(udp *LocalAcceptUDPConn, tcp net.Conn, logger *logrus.Logger, usage *web.Usage, remotePort int, sniffer bool, rtt int64, activeConnections *map[string]*LocalAcceptUDPConn, mu *sync.Mutex) {
+func UDPConnectionHandler(ctx context.Context, udp *LocalAcceptUDPConn, tcp net.Conn, logger *logrus.Logger, usage *web.Usage, remotePort int, sniffer bool, rtt int64, activeConnections *map[string]*LocalAcceptUDPConn, mu *sync.Mutex) {
+	stopCh := make(chan struct{})
+	var stopOnce sync.Once
+	triggerStop := func() { stopOnce.Do(func() { close(stopCh) }) }
+	stopCtx := context.AfterFunc(ctx, func() {
+		triggerStop()
+		_ = tcp.Close()
+	})
+	defer stopCtx()
+
 	done := make(chan struct{})
 	if rtt <= 0 {
 		rtt = 100
 	}
 
 	go func() {
-		udpToTCP(tcp, udp, logger, usage, remotePort, sniffer)
-		tcp.Close()
-		close(done)
+		defer close(done)
+		defer triggerStop()
+		udpToTCP(ctx, stopCh, tcp, udp, logger, usage, remotePort, sniffer)
+		_ = tcp.Close()
 	}()
 
 	tcpToUDP(tcp, udp, logger, usage, remotePort, sniffer, rtt)
-	tcp.Close()
+	triggerStop()
+	_ = tcp.Close()
 	<-done
 
 	mu.Lock()
@@ -189,7 +205,7 @@ func UDPConnectionHandler(udp *LocalAcceptUDPConn, tcp net.Conn, logger *logrus.
 	mu.Unlock()
 }
 
-func udpToTCP(tcp net.Conn, udp *LocalAcceptUDPConn, logger *logrus.Logger, usage *web.Usage, remotePort int, sniffer bool) {
+func udpToTCP(ctx context.Context, stopCh <-chan struct{}, tcp net.Conn, udp *LocalAcceptUDPConn, logger *logrus.Logger, usage *web.Usage, remotePort int, sniffer bool) {
 	header := make([]byte, 2)
 	const inactivityTimeout = 60 * time.Second
 	idleTimer := time.NewTimer(inactivityTimeout)
@@ -197,6 +213,10 @@ func udpToTCP(tcp net.Conn, udp *LocalAcceptUDPConn, logger *logrus.Logger, usag
 
 	for {
 		select {
+		case <-ctx.Done():
+			return
+		case <-stopCh:
+			return
 		case data, ok := <-udp.payload:
 			if !ok {
 				return
@@ -242,13 +262,11 @@ func tcpToUDP(tcp net.Conn, udp *LocalAcceptUDPConn, logger *logrus.Logger, usag
 	timestampBuf := make([]byte, 4)
 
 	for {
+		// Consume the 4-byte client timestamp header for wire compatibility,
+		// without comparing cross-host wall clocks (clock skew would falsely
+		// mark every packet congested and trigger a per-packet connection storm).
 		if _, err := io.ReadFull(tcp, timestampBuf); err != nil {
 			return
-		}
-		packetTimestamp := int64(binary.BigEndian.Uint32(timestampBuf))
-		lastMillis := time.Now().UnixMilli() % (10 * 60 * 1000)
-		if lastMillis-packetTimestamp > 3*rtt {
-			udp.IsCongested = true
 		}
 
 		if _, err := io.ReadFull(tcp, lenBuf); err != nil {

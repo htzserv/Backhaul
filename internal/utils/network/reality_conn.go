@@ -255,8 +255,11 @@ func readAndParseClientHello(conn net.Conn, timeout time.Duration) ([]byte, *par
 		}
 
 		body := make([]byte, recLen)
-		if _, err := io.ReadFull(conn, body); err != nil {
-			raw.Write(body)
+		n, err := io.ReadFull(conn, body)
+		if err != nil {
+			if n > 0 {
+				raw.Write(body[:n])
+			}
 			return raw.Bytes(), nil, err
 		}
 		raw.Write(body)
@@ -339,26 +342,28 @@ func parseClientHelloBytes(b []byte) (*parsedClientHello, error) {
 // RealityListener intercepts incoming TCP connections, authenticates REALITY
 // ClientHellos, and transparently proxies unauthorized probes to RealityDest.
 type RealityListener struct {
-	raw        net.Listener
-	cfg        RealityServerConfig
-	ctx        context.Context
-	cancel     context.CancelFunc
-	acceptCh   chan net.Conn
-	hsSem      chan struct{}
-	replayMu   sync.Mutex
-	seenReplay map[[32]byte]int64
+	raw         net.Listener
+	cfg         RealityServerConfig
+	ctx         context.Context
+	cancel      context.CancelFunc
+	acceptCh    chan net.Conn
+	hsSem       chan struct{}
+	fallbackSem chan struct{}
+	replayMu    sync.Mutex
+	seenReplay  map[[32]byte]int64
 }
 
 func ListenReality(parentCtx context.Context, raw net.Listener, cfg RealityServerConfig) *RealityListener {
 	ctx, cancel := context.WithCancel(parentCtx)
 	rl := &RealityListener{
-		raw:        raw,
-		cfg:        cfg,
-		ctx:        ctx,
-		cancel:     cancel,
-		acceptCh:   make(chan net.Conn, 128),
-		hsSem:      make(chan struct{}, 128),
-		seenReplay: make(map[[32]byte]int64),
+		raw:         raw,
+		cfg:         cfg,
+		ctx:         ctx,
+		cancel:      cancel,
+		acceptCh:    make(chan net.Conn, 128),
+		hsSem:       make(chan struct{}, 128),
+		fallbackSem: make(chan struct{}, 64),
+		seenReplay:  make(map[[32]byte]int64),
 	}
 	go rl.acceptLoop()
 	go rl.pruneReplayLoop()
@@ -416,19 +421,15 @@ func (rl *RealityListener) acceptLoop() {
 	for {
 		conn, err := rl.raw.Accept()
 		if err != nil {
-			select {
-			case <-rl.ctx.Done():
+			if errors.Is(err, net.ErrClosed) || rl.ctx.Err() != nil {
 				return
-			default:
-				continue
 			}
+			time.Sleep(10 * time.Millisecond)
+			continue
 		}
 		select {
 		case rl.hsSem <- struct{}{}:
-			go func(c net.Conn) {
-				defer func() { <-rl.hsSem }()
-				rl.handleIncoming(c)
-			}(conn)
+			go rl.handleIncoming(conn)
 		default:
 			_ = conn.Close()
 		}
@@ -436,6 +437,15 @@ func (rl *RealityListener) acceptLoop() {
 }
 
 func (rl *RealityListener) handleIncoming(conn net.Conn) {
+	hsReleased := false
+	releaseHS := func() {
+		if !hsReleased {
+			hsReleased = true
+			<-rl.hsSem
+		}
+	}
+	defer releaseHS()
+
 	rawBytes, ch, err := readAndParseClientHello(conn, 6*time.Second)
 	authed := err == nil &&
 		ch != nil &&
@@ -444,7 +454,15 @@ func (rl *RealityListener) handleIncoming(conn net.Conn) {
 		rl.checkAndMarkReplay(ch.SessionID)
 
 	if !authed {
-		rl.proxyToDest(conn, rawBytes)
+		// Release handshake slot BEFORE fallback proxying so scanner probes cannot DoS real clients.
+		releaseHS()
+		select {
+		case rl.fallbackSem <- struct{}{}:
+			defer func() { <-rl.fallbackSem }()
+			rl.proxyToDest(conn, rawBytes)
+		default:
+			_ = conn.Close()
+		}
 		return
 	}
 
@@ -484,6 +502,8 @@ func (rl *RealityListener) proxyToDest(clientConn net.Conn, initialBytes []byte)
 	}
 	defer destConn.Close()
 
+	_ = clientConn.SetDeadline(time.Now().Add(30 * time.Second))
+	_ = destConn.SetDeadline(time.Now().Add(30 * time.Second))
 	if len(initialBytes) > 0 {
 		if _, err := destConn.Write(initialBytes); err != nil {
 			return

@@ -118,7 +118,13 @@ func (c *WsTransport) channelDialer() {
 			tunnelWSConn, err := network.WebSocketDialer(c.ctx, c.config.RemoteAddr, c.config.EdgeIP, c.config.SNI, c.config.UTLSFingerprint, c.config.TLSFragment, "/channel", c.config.DialTimeOut, c.config.KeepAlive, true, c.config.Token, c.config.Mode, 2, 0, 0)
 			if err != nil {
 				c.logger.Errorf("control channel dialer: %v", err)
-				time.Sleep(c.config.RetryInterval)
+				t := time.NewTimer(c.config.RetryInterval)
+				select {
+				case <-c.ctx.Done():
+					t.Stop()
+					return
+				case <-t.C:
+				}
 				continue
 			}
 			c.setControl(tunnelWSConn)
@@ -162,12 +168,19 @@ func (c *WsTransport) poolMaintainer() {
 			poolConnectionsAvg := (int(atomic.LoadInt32(&poolConnectionsSum)) + 9) / 10
 			atomic.StoreInt32(&poolConnectionsSum, 0)
 
-			if (loadConnections + a) > poolConnectionsAvg*b {
+			maxPoolSize := c.config.ConnPoolSize * 8
+			if maxPoolSize < 128 {
+				maxPoolSize = 128
+			}
+			if (loadConnections+a) > poolConnectionsAvg*b && newPoolSize < maxPoolSize {
 				newPoolSize++
 				go c.tunnelDialer()
 			} else if float64(loadConnections+x) < float64(poolConnectionsAvg)*y && newPoolSize > c.config.ConnPoolSize {
 				newPoolSize--
-				c.controlFlow <- struct{}{}
+				select {
+				case c.controlFlow <- struct{}{}:
+				default:
+				}
 			}
 		}
 	}
@@ -201,7 +214,11 @@ func (c *WsTransport) channelHandler() {
 				if len(msg) == 0 {
 					continue
 				}
-				msgChan <- msg[0]
+				select {
+				case msgChan <- msg[0]:
+				case <-c.ctx.Done():
+					return
+				}
 			}
 		}
 	}()
@@ -237,23 +254,26 @@ func (c *WsTransport) channelHandler() {
 }
 
 func (c *WsTransport) tunnelDialer() {
-	tunnelConn, err := network.WebSocketDialer(c.ctx, c.config.RemoteAddr, c.config.EdgeIP, c.config.SNI, c.config.UTLSFingerprint, c.config.TLSFragment, "/tunnel", c.config.DialTimeOut, c.config.KeepAlive, c.config.Nodelay, c.config.Token, c.config.Mode, 2, 1024*1024, 1024*1024)
+	tunnelConn, err := network.WebSocketDialer(c.ctx, c.config.RemoteAddr, c.config.EdgeIP, c.config.SNI, c.config.UTLSFingerprint, c.config.TLSFragment, "/tunnel", c.config.DialTimeOut, c.config.KeepAlive, c.config.Nodelay, c.config.Token, c.config.Mode, 2, 0, 0)
 	if err != nil {
 		c.logger.Debugf("ws tunnel dialer: %v", err)
 		return
 	}
 
 	atomic.AddInt32(&c.poolConnections, 1)
+	stopClose := context.AfterFunc(c.ctx, func() { _ = tunnelConn.Close() })
 
 	for {
 		select {
 		case <-c.ctx.Done():
+			stopClose()
 			tunnelConn.Close()
 			atomic.AddInt32(&c.poolConnections, -1)
 			return
 		default:
 			_, remoteAddrBytes, err := tunnelConn.ReadMessage()
 			if err != nil {
+				stopClose()
 				tunnelConn.Close()
 				atomic.AddInt32(&c.poolConnections, -1)
 				return
@@ -262,6 +282,7 @@ func (c *WsTransport) tunnelDialer() {
 				continue
 			}
 
+			stopClose()
 			atomic.AddInt32(&c.poolConnections, -1)
 			remoteAddr := string(remoteAddrBytes)
 			port, resolvedAddr, err := network.ResolveRemoteAddr(remoteAddr)

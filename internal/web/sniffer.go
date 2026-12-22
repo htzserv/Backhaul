@@ -12,8 +12,10 @@ import (
 	stdnet "net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -48,6 +50,9 @@ type Usage struct {
 	statsMu      sync.Mutex // guards the stats cache below
 	cachedStats  *SystemStats
 	cachedAt     time.Time
+	prevNetSent  uint64
+	prevNetRecv  uint64
+	prevNetAt    time.Time
 }
 
 const statsCacheTTL = 3 * time.Second
@@ -280,27 +285,26 @@ func (m *Usage) statsHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func (m *Usage) AddOrUpdatePort(port int, usage uint64) {
+	if m == nil {
+		return
+	}
 	// Keep the live total up to date (no need to wait for the periodic save)
 	m.totalTraffic.Add(usage)
+	if !m.sniffer {
+		return
+	}
 	m.addToStore(port, usage)
 }
 
-// addToStore adds usage to the in-memory per-port store.
+// addToStore adds usage to the in-memory per-port store lock-free using *atomic.Uint64.
 func (m *Usage) addToStore(port int, usage uint64) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	// Retrieve current usage data for the port
-	value, ok := m.dataStore.Load(port)
-	if ok {
-		// Port exists, update usage
-		portUsage := value.(PortUsage)
-		portUsage.Usage += usage
-		m.dataStore.Store(port, portUsage)
-	} else {
-		// Port does not exist, create new entry
-		m.dataStore.Store(port, PortUsage{Port: port, Usage: usage})
+	if v, ok := m.dataStore.Load(port); ok {
+		v.(*atomic.Uint64).Add(usage)
+		return
 	}
+	ctr := &atomic.Uint64{}
+	actual, _ := m.dataStore.LoadOrStore(port, ctr)
+	actual.(*atomic.Uint64).Add(usage)
 }
 
 // loadInitialTotal seeds the total counter with the usage persisted on disk.
@@ -379,10 +383,25 @@ func (m *Usage) saveUsageData() {
 		return
 	}
 
-	// Step 6: Write atomically (temp file + rename) so readers never see a partial file
-	tmp := m.snifferLog + ".tmp"
-	if err := os.WriteFile(tmp, data, 0644); err != nil {
+	// Step 6: Write atomically via unique temp file in same dir so concurrent reloads never clobber .tmp
+	tmpFile, err := os.CreateTemp(filepath.Dir(m.snifferLog), ".sniffer-*.tmp")
+	if err != nil {
+		m.logger.Errorf("error creating temp usage file: %v", err)
+		restore()
+		return
+	}
+	tmp := tmpFile.Name()
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmp)
 		m.logger.Errorf("error writing usage data to file: %v", err)
+		restore()
+		return
+	}
+	_ = tmpFile.Chmod(0644)
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmp)
+		m.logger.Errorf("error closing temp usage file: %v", err)
 		restore()
 		return
 	}
@@ -458,16 +477,16 @@ func (m *Usage) usageDataWithReadableUsage(usageData []PortUsage) []struct {
 	return result
 }
 
-// collectUsageDataFromSyncMap gathers data from sync.Map
+// collectUsageDataFromSyncMap atomically drains per-port deltas without blocking writers.
 func (m *Usage) collectUsageDataFromSyncMap() []PortUsage {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
 	var usageData []PortUsage
 	m.dataStore.Range(func(key, value interface{}) bool {
-		if portUsage, ok := value.(PortUsage); ok {
-			usageData = append(usageData, portUsage)
-			m.dataStore.Delete(key)
+		if port, ok := key.(int); ok {
+			if ctr, ok2 := value.(*atomic.Uint64); ok2 {
+				if delta := ctr.Swap(0); delta > 0 {
+					usageData = append(usageData, PortUsage{Port: port, Usage: delta})
+				}
+			}
 		}
 		return true
 	})
@@ -519,24 +538,40 @@ func (m *Usage) getSystemStats() (*SystemStats, error) {
 	return &cp, nil
 }
 
+func countActiveConnectionsFast() string {
+	if runtime.GOOS != "linux" {
+		return "N/A"
+	}
+	var total int64
+	found := false
+	for _, p := range []string{"/proc/net/sockstat", "/proc/net/sockstat6"} {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		found = true
+		for _, ln := range strings.Split(string(b), "\n") {
+			f := strings.Fields(ln)
+			if len(f) < 3 {
+				continue
+			}
+			if (f[0] == "TCP:" || f[0] == "TCP6:" || f[0] == "UDP:" || f[0] == "UDP6:") && f[1] == "inuse" {
+				if v, perr := strconv.ParseInt(f[2], 10, 64); perr == nil {
+					total += v
+				}
+			}
+		}
+	}
+	if !found {
+		return "N/A"
+	}
+	return strconv.FormatInt(total, 10)
+}
+
 func (m *Usage) collectSystemStats() (*SystemStats, error) {
+	now := time.Now()
 
-	// Get initial network stats
-	initialStats, err := m.getNetworkStats()
-	if err != nil {
-		return nil, err
-	}
-
-	// Wait for 1 second
-	time.Sleep(1 * time.Second)
-
-	// Get updated network stats
-	finalStats, err := m.getNetworkStats()
-	if err != nil {
-		return nil, err
-	}
-
-	// Get CPU usage
+	// Get CPU usage (non-blocking delta since previous call)
 	cpuPercent, err := cpu.Percent(0, false)
 	if err != nil {
 		return nil, err
@@ -563,7 +598,7 @@ func (m *Usage) collectSystemStats() (*SystemStats, error) {
 		return nil, err
 	}
 
-	// Get Network traffic
+	// Get Network traffic (single call; compute delta speed without blocking 1s sleep)
 	netStats, err := net.IOCounters(false)
 	if err != nil {
 		return nil, err
@@ -572,15 +607,24 @@ func (m *Usage) collectSystemStats() (*SystemStats, error) {
 		return nil, fmt.Errorf("no network IO counters found")
 	}
 
-	// Get all active network connections (TCP, UDP, etc.)
-	connectionsCount := "N/A"
-	if connections, err := net.Connections("all"); err == nil {
-		connectionsCount = fmt.Sprintf("%d", len(connections))
+	var uploadSpeed, downloadSpeed float64
+	if !m.prevNetAt.IsZero() {
+		dt := now.Sub(m.prevNetAt).Seconds()
+		if dt >= 0.2 {
+			if netStats[0].BytesSent >= m.prevNetSent {
+				uploadSpeed = float64(netStats[0].BytesSent-m.prevNetSent) / dt
+			}
+			if netStats[0].BytesRecv >= m.prevNetRecv {
+				downloadSpeed = float64(netStats[0].BytesRecv-m.prevNetRecv) / dt
+			}
+		}
 	}
+	m.prevNetSent = netStats[0].BytesSent
+	m.prevNetRecv = netStats[0].BytesRecv
+	m.prevNetAt = now
 
-	// Calculate upload and download speeds
-	uploadSpeed := float64(finalStats.BytesSent - initialStats.BytesSent)
-	downloadSpeed := float64(finalStats.BytesRecv - initialStats.BytesRecv)
+	// Lightweight kernel socket count (avoids gopsutil net.Connections("all") /proc/*/fd scan)
+	connectionsCount := countActiveConnectionsFast()
 
 	stats := &SystemStats{
 		TunnelStatus:    m.GetStatus(),
@@ -714,7 +758,7 @@ func (m *Usage) handleHealth(w http.ResponseWriter, r *http.Request) {
 	connected := strings.HasPrefix(st, "Connected")
 	resp := map[string]any{
 		"ok":            true,
-		"version":       "v1.3.3",
+		"version":       "v1.3.4",
 		"status":        st,
 		"connected":     connected,
 		"rtt_ms":        float64(int(m.GetRTTMs()*10+0.5)) / 10.0,
@@ -736,7 +780,7 @@ func (m *Usage) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		connVal = 1
 	}
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-	fmt.Fprintf(w, "# TYPE backhaul_info gauge\nbackhaul_info{version=\"v1.3.3\"} 1\n")
+	fmt.Fprintf(w, "# TYPE backhaul_info gauge\nbackhaul_info{version=\"v1.3.4\"} 1\n")
 	fmt.Fprintf(w, "# TYPE backhaul_connected gauge\nbackhaul_connected %d\n", connVal)
 	fmt.Fprintf(w, "# TYPE backhaul_rtt_ms gauge\nbackhaul_rtt_ms %.2f\n", m.GetRTTMs())
 	fmt.Fprintf(w, "# TYPE backhaul_hb_loss_ratio gauge\nbackhaul_hb_loss_ratio %.4f\n", m.GetHBLossPct()/100.0)
@@ -745,15 +789,19 @@ func (m *Usage) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(w, "# TYPE backhaul_goroutines gauge\nbackhaul_goroutines %d\n", runtime.NumGoroutine())
 	if m.sniffer {
 		perPort := map[int]uint64{}
+		m.saveMu.Lock()
 		for _, u := range m.getUsageFromFile() {
 			perPort[u.Port] += u.Usage
 		}
-		m.dataStore.Range(func(_, value interface{}) bool {
-			if pu, ok := value.(PortUsage); ok {
-				perPort[pu.Port] += pu.Usage
+		m.dataStore.Range(func(key, value interface{}) bool {
+			if port, ok := key.(int); ok {
+				if ctr, ok2 := value.(*atomic.Uint64); ok2 {
+					perPort[port] += ctr.Load()
+				}
 			}
 			return true
 		})
+		m.saveMu.Unlock()
 		if len(perPort) > 0 {
 			ports := make([]int, 0, len(perPort))
 			for p := range perPort {

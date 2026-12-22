@@ -2,6 +2,7 @@ package transport
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"strconv"
@@ -105,14 +106,15 @@ func (s *UdpTransport) Restart() {
 	s.ctx = ctx
 	s.cancel = cancel
 
-	// Re-initialize variables
+	// Re-initialize variables safely (never overwrite a live sync.Mutex)
 	s.tunnelChannel = make(chan *TunnelUDPConn, s.config.ChannelSize)
 	s.reqNewConnChan = make(chan struct{}, s.config.ChannelSize)
 	s.usageMonitor = web.NewDataStore(fmt.Sprintf(":%v", s.config.WebPort), ctx, s.config.SnifferLog, s.config.Sniffer, &s.config.TunnelStatus, s.logger)
 	s.usageMonitor.SetStatus("")
 	s.controlChannel = nil
-	s.activeConnections = map[string]*TunnelUDPConn{}
-	s.activeMu = sync.Mutex{}
+	s.activeMu.Lock()
+	clear(s.activeConnections)
+	s.activeMu.Unlock()
 
 	go s.Start()
 }
@@ -127,6 +129,8 @@ func (s *UdpTransport) channelHandshake() {
 	s.logger.Infof("server started successfully, listening on address: %s", listener.Addr().String())
 
 	defer listener.Close()
+	stopClose := context.AfterFunc(s.ctx, func() { _ = listener.Close() })
+	defer stopClose()
 
 loop:
 	for {
@@ -136,7 +140,11 @@ loop:
 		default:
 			conn, err := listener.Accept()
 			if err != nil {
+				if errors.Is(err, net.ErrClosed) || s.ctx.Err() != nil {
+					return
+				}
 				s.logger.Debugf("failed to accept control channel connection on %s: %v", listener.Addr().String(), err)
+				time.Sleep(10 * time.Millisecond)
 				continue
 			}
 
@@ -180,6 +188,7 @@ loop:
 			}
 
 			s.controlChannel = conn
+			s.usageMonitor.SetStatus("Connected (UDP)")
 
 			s.logger.Info("control channel successfully established.")
 
@@ -215,7 +224,11 @@ func (s *UdpTransport) channelHandler() {
 					}
 					return
 				}
-				messageChan <- message
+				select {
+				case messageChan <- message:
+				case <-s.ctx.Done():
+					return
+				}
 			}
 		}
 	}()
@@ -236,7 +249,9 @@ func (s *UdpTransport) channelHandler() {
 			return
 
 		case <-s.reqNewConnChan:
+			_ = s.controlChannel.SetWriteDeadline(time.Now().Add(5 * time.Second))
 			err := utils.SendBinaryByte(s.controlChannel, utils.SG_Chan)
+			_ = s.controlChannel.SetWriteDeadline(time.Time{})
 			if err != nil {
 				s.logger.Error("failed to send request new connection signal. ", err)
 				go s.Restart()
@@ -244,7 +259,9 @@ func (s *UdpTransport) channelHandler() {
 			}
 
 		case <-ticker.C:
+			_ = s.controlChannel.SetWriteDeadline(time.Now().Add(5 * time.Second))
 			err := utils.SendBinaryByte(s.controlChannel, utils.SG_HB)
+			_ = s.controlChannel.SetWriteDeadline(time.Time{})
 			if err != nil {
 				s.logger.Error("failed to send heartbeat signal")
 				go s.Restart()
@@ -286,6 +303,8 @@ func (s *UdpTransport) tunnelListener() {
 	}
 
 	defer listener.Close()
+	stopClose := context.AfterFunc(s.ctx, func() { _ = listener.Close() })
+	defer stopClose()
 
 	s.logger.Infof("UDP tunnel listener started successfully, listening on address: %s", listener.LocalAddr().String())
 
@@ -305,7 +324,11 @@ func (s *UdpTransport) acceptTunnelConn(listener *net.UDPConn) {
 		default:
 			n, addr, err := listener.ReadFromUDP(buf)
 			if err != nil {
+				if errors.Is(err, net.ErrClosed) || s.ctx.Err() != nil {
+					return
+				}
 				s.logger.Errorf("failed to read from tunnel UDP listener: %v", err)
+				time.Sleep(10 * time.Millisecond)
 				continue
 			}
 
@@ -318,7 +341,9 @@ func (s *UdpTransport) acceptTunnelConn(listener *net.UDPConn) {
 				// Send the payload to the existing connection's payload channel
 				select {
 				case existingConn.payload <- append([]byte(nil), buf[:n]...): // Copy the packet to avoid data overwriting
-					s.logger.Tracef("buffered %d bytes for existing connection %s", n, addr.String())
+					if s.logger.IsLevelEnabled(logrus.TraceLevel) {
+						s.logger.Tracef("buffered %d bytes for existing connection %s", n, addr.String())
+					}
 
 				default:
 					s.logger.Warnf("payload channel for connection %s is full, dropping UDP packet", addr.String())
@@ -326,16 +351,19 @@ func (s *UdpTransport) acceptTunnelConn(listener *net.UDPConn) {
 				s.activeMu.Unlock()
 				continue
 			}
-
+			tooMany := len(s.activeConnections) >= 4096
 			s.activeMu.Unlock()
+			if tooMany {
+				continue
+			}
 
 			if !utils.EqualToken(string(buf[:n]), s.config.Token) { // For new connections, validate the token
 				s.logger.Errorf("invalid token received from %s", addr.String())
 				continue
 			}
 
-			// Initialize the payload channel for the new connection
-			payloadChan := make(chan []byte, 100_000)
+			// Initialize bounded payload channel (512 packets ~12KiB instead of 100k ~2.4MiB/flow)
+			payloadChan := make(chan []byte, 512)
 
 			// Create a new TunnelUDPConn
 			tunnelConn := TunnelUDPConn{
@@ -360,8 +388,10 @@ func (s *UdpTransport) acceptTunnelConn(listener *net.UDPConn) {
 			default:
 				s.logger.Warn("UDP tunnel channel is full")
 				// Close the newly created connection as it couldn't be added
-				close(tunnelConn.payload)
+				s.activeMu.Lock()
 				delete(s.activeConnections, key)
+				close(tunnelConn.payload)
+				s.activeMu.Unlock()
 			}
 		}
 	}
@@ -451,7 +481,7 @@ func (s *UdpTransport) parsePortMappings() {
 			} else {
 				// Handle single local port case
 				port, err := strconv.Atoi(localPortOrRange)
-				if err == nil && port > 1 && port < 65535 { // format port=remoteAddress
+				if err == nil && port >= 1 && port <= 65535 { // format port=remoteAddress
 					localAddr = fmt.Sprintf(":%d", port)
 				} else {
 					localAddr = localPortOrRange // format ip:port=remoteAddress
@@ -480,6 +510,8 @@ func (s *UdpTransport) localListener(localAddr, remoteAddr string) {
 	}
 
 	defer listener.Close()
+	stopClose := context.AfterFunc(s.ctx, func() { _ = listener.Close() })
+	defer stopClose()
 
 	s.logger.Infof("UDP listener started successfully, listening on address: %s", listener.LocalAddr().String())
 
@@ -506,7 +538,11 @@ func (s *UdpTransport) localListener(localAddr, remoteAddr string) {
 			default:
 				n, addr, err := listener.ReadFromUDP(buf)
 				if err != nil {
+					if errors.Is(err, net.ErrClosed) || s.ctx.Err() != nil {
+						return
+					}
 					s.logger.Errorf("failed to read from UDP listener: %v", err)
+					time.Sleep(10 * time.Millisecond)
 					continue
 				}
 
@@ -519,18 +555,24 @@ func (s *UdpTransport) localListener(localAddr, remoteAddr string) {
 					// If connection is active and not closed, send payload
 					select {
 					case existingConn.payload <- append([]byte(nil), buf[:n]...):
-						s.logger.Tracef("buffered %d bytes for existing connection %s", n, addr.String())
+						if s.logger.IsLevelEnabled(logrus.TraceLevel) {
+							s.logger.Tracef("buffered %d bytes for existing connection %s", n, addr.String())
+						}
 					default:
 						s.logger.Warnf("payload channel for connection %s is full, dropping UDP packet", addr.String())
 					}
 					mu.Unlock()
 					continue
 				}
-
+				tooMany := len(activeConnections) >= 4096
 				mu.Unlock()
+				if tooMany {
+					continue
+				}
 
-				// Create a new payload channel for this connection, Buffer up to 100,000 packets for the connection
-				payloadChan := make(chan []byte, 100_000)
+				// Create a bounded payload channel (512 packets ~12KiB instead of 100k ~2.4MiB/flow)
+				payloadChan := make(chan []byte, 512)
+				payloadChan <- append([]byte(nil), buf[:n]...) // Enqueue first packet before publishing to udpChan
 
 				// Build the UDP connection object
 				newUDPConn := LocalUDPConn{
@@ -549,22 +591,21 @@ func (s *UdpTransport) localListener(localAddr, remoteAddr string) {
 				select {
 				case udpChan <- &newUDPConn:
 					s.logger.Debugf("accepted UDP connection from %s", addr.String())
-					payloadChan <- append([]byte(nil), buf[:n]...) // Send a copy of the new payload to the channel
 
-					// Request a new TCP connection
+					// Request a new tunnel connection
 					select {
 					case s.reqNewConnChan <- struct{}{}:
-						// Successfully requested a new TCP connection
 					default:
-						// The channel is full, do nothing
 						s.logger.Warn("channel is full, cannot request a new connection")
 					}
 
 				default:
 					s.logger.Warn("UDP channel is full, dropping packet.")
 					// Close the newly created connection as it couldn't be added
-					close(newUDPConn.payload)
+					mu.Lock()
 					delete(activeConnections, key)
+					close(newUDPConn.payload)
+					mu.Unlock()
 				}
 			}
 		}
@@ -575,36 +616,60 @@ func (s *UdpTransport) localListener(localAddr, remoteAddr string) {
 }
 
 func (s *UdpTransport) handleLoop(udpChan chan *LocalUDPConn, activeConnections *map[string]*LocalUDPConn, mu *sync.Mutex) {
+	cleanupLocal := func(lc *LocalUDPConn) {
+		mu.Lock()
+		key := lc.addr.String()
+		if cur, ok := (*activeConnections)[key]; ok && cur == lc {
+			delete(*activeConnections, key)
+			close(lc.payload)
+		}
+		mu.Unlock()
+	}
 	for {
 		select {
 		case <-s.ctx.Done():
 			return
 		case localConn := <-udpChan:
-			if time.Now().UnixMilli()-localConn.timeCreated > 3000 { // 3000ms
-				s.logger.Debugf("timeouted local connection: %d ms", time.Now().UnixMilli()-localConn.timeCreated)
-				continue
-			}
-
 		loop:
 			for {
+				remaining := 3000 - (time.Now().UnixMilli() - localConn.timeCreated)
+				if remaining <= 0 {
+					s.logger.Debugf("timeouted local connection: %d ms", time.Now().UnixMilli()-localConn.timeCreated)
+					cleanupLocal(localConn)
+					break loop
+				}
+				waitTimer := time.NewTimer(time.Duration(remaining) * time.Millisecond)
 				select {
 				case <-s.ctx.Done():
+					waitTimer.Stop()
+					cleanupLocal(localConn)
 					return
-
+				case <-waitTimer.C:
+					cleanupLocal(localConn)
+					break loop
 				case tunnelConn := <-s.tunnelChannel:
+					waitTimer.Stop()
 					close(tunnelConn.ping)
 					tunnelConn.mu.Lock()
 
 					// Send the target addr over the connection
 					if _, err := tunnelConn.listener.WriteTo([]byte(localConn.remoteAddr), tunnelConn.addr); err != nil {
 						s.logger.Errorf("%v", err)
+						s.activeMu.Lock()
+						if cur, ok := s.activeConnections[tunnelConn.addr.String()]; ok && cur == tunnelConn {
+							delete(s.activeConnections, tunnelConn.addr.String())
+							close(tunnelConn.payload)
+						}
+						s.activeMu.Unlock()
 						continue loop
 					}
 
 					// Handle data exchange between connections
 					go s.udpCopy(localConn, tunnelConn, activeConnections, mu)
 
-					s.logger.Debugf("initiate new handler for connection %s with timestamp %d", localConn.addr.String(), localConn.timeCreated)
+					if s.logger.IsLevelEnabled(logrus.DebugLevel) {
+						s.logger.Debugf("initiate new handler for connection %s with timestamp %d", localConn.addr.String(), localConn.timeCreated)
+					}
 					break loop
 				}
 			}
@@ -613,43 +678,65 @@ func (s *UdpTransport) handleLoop(udpChan chan *LocalUDPConn, activeConnections 
 }
 
 func (s *UdpTransport) udpCopy(udpLocal *LocalUDPConn, udpTunnel *TunnelUDPConn, activeConnections *map[string]*LocalUDPConn, mu *sync.Mutex) {
+	stopCh := make(chan struct{})
+	var stopOnce sync.Once
+	triggerStop := func() { stopOnce.Do(func() { close(stopCh) }) }
 	done := make(chan struct{})
 
 	// Handle data from local to tunnel
 	go func() {
 		defer close(done)
-		s.udpLocalCopy(udpLocal, udpTunnel)
+		defer triggerStop()
+		s.udpLocalCopy(udpLocal, udpTunnel, stopCh)
 	}()
 
 	// Handle data from tunnel to local
-	s.udpTunnelCopy(udpTunnel, udpLocal)
+	s.udpTunnelCopy(udpTunnel, udpLocal, stopCh)
+	triggerStop()
 
 	// Wait until one of the directions is done (connection closed or idle)
 	<-done
 
 	// Remove local connection from active connections and close the channel
 	mu.Lock()
-	close(udpLocal.payload)
-	delete(*activeConnections, udpLocal.addr.String())
+	if cur, ok := (*activeConnections)[udpLocal.addr.String()]; ok && cur == udpLocal {
+		delete(*activeConnections, udpLocal.addr.String())
+		close(udpLocal.payload)
+	}
 	mu.Unlock()
 
 	// Remove tunnel connection from active connections and close the channel
 	s.activeMu.Lock()
-	close(udpTunnel.payload)
-	delete(s.activeConnections, udpTunnel.addr.String())
+	if cur, ok := s.activeConnections[udpTunnel.addr.String()]; ok && cur == udpTunnel {
+		delete(s.activeConnections, udpTunnel.addr.String())
+		close(udpTunnel.payload)
+	}
 	s.activeMu.Unlock()
 
 }
 
-func (s *UdpTransport) udpLocalCopy(from *LocalUDPConn, to *TunnelUDPConn) {
-	inactivityTimeout := 60 * time.Second // Define a 60-second inactivity timeout
+func (s *UdpTransport) udpLocalCopy(from *LocalUDPConn, to *TunnelUDPConn, stopCh <-chan struct{}) {
+	const inactivityTimeout = 60 * time.Second
+	idleTimer := time.NewTimer(inactivityTimeout)
+	defer idleTimer.Stop()
 
 	for {
 		select {
+		case <-s.ctx.Done():
+			return
+		case <-stopCh:
+			return
 		case data, ok := <-from.payload: // Wait for data on the UDP payload channel
 			if !ok {
 				return
 			}
+			if !idleTimer.Stop() {
+				select {
+				case <-idleTimer.C:
+				default:
+				}
+			}
+			idleTimer.Reset(inactivityTimeout)
 
 			packetSize := len(data)
 
@@ -668,24 +755,41 @@ func (s *UdpTransport) udpLocalCopy(from *LocalUDPConn, to *TunnelUDPConn) {
 				s.usageMonitor.AddOrUpdatePort(from.listener.LocalAddr().(*net.UDPAddr).Port, uint64(totalWritten))
 			}
 
-			s.logger.Debugf("forwarded %d bytes from local connection %s to tunnel", packetSize, from.addr.String())
+			if s.logger.IsLevelEnabled(logrus.DebugLevel) {
+				s.logger.Debugf("forwarded %d bytes from local connection %s to tunnel", packetSize, from.addr.String())
+			}
 
-		case <-time.After(inactivityTimeout): // Timeout after 30 seconds of inactivity
-			s.logger.Debugf("connection idle for 60 seconds, closing UDP connection for %s", from.addr.String())
+		case <-idleTimer.C:
+			if s.logger.IsLevelEnabled(logrus.DebugLevel) {
+				s.logger.Debugf("connection idle for 60 seconds, closing UDP connection for %s", from.addr.String())
+			}
 			return
 		}
 	}
 }
 
-func (s *UdpTransport) udpTunnelCopy(from *TunnelUDPConn, to *LocalUDPConn) {
-	inactivityTimeout := 60 * time.Second // Define a 60-second inactivity timeout
+func (s *UdpTransport) udpTunnelCopy(from *TunnelUDPConn, to *LocalUDPConn, stopCh <-chan struct{}) {
+	const inactivityTimeout = 60 * time.Second
+	idleTimer := time.NewTimer(inactivityTimeout)
+	defer idleTimer.Stop()
 
 	for {
 		select {
+		case <-s.ctx.Done():
+			return
+		case <-stopCh:
+			return
 		case data, ok := <-from.payload: // Wait for data on the UDP payload channel
 			if !ok {
 				return
 			}
+			if !idleTimer.Stop() {
+				select {
+				case <-idleTimer.C:
+				default:
+				}
+			}
+			idleTimer.Reset(inactivityTimeout)
 
 			packetSize := len(data)
 
@@ -704,10 +808,14 @@ func (s *UdpTransport) udpTunnelCopy(from *TunnelUDPConn, to *LocalUDPConn) {
 				s.usageMonitor.AddOrUpdatePort(to.listener.LocalAddr().(*net.UDPAddr).Port, uint64(totalWritten))
 			}
 
-			s.logger.Debugf("forwarded %d bytes from local connection %s to tunnel", packetSize, from.addr.String())
+			if s.logger.IsLevelEnabled(logrus.DebugLevel) {
+				s.logger.Debugf("forwarded %d bytes from local connection %s to tunnel", packetSize, from.addr.String())
+			}
 
-		case <-time.After(inactivityTimeout): // Timeout after 30 seconds of inactivity
-			s.logger.Debugf("connection idle for 60 seconds, closing UDP connection for %s", from.addr.String())
+		case <-idleTimer.C:
+			if s.logger.IsLevelEnabled(logrus.DebugLevel) {
+				s.logger.Debugf("connection idle for 60 seconds, closing UDP connection for %s", from.addr.String())
+			}
 			return
 		}
 	}

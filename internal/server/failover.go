@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net"
@@ -125,6 +126,7 @@ func (s *Server) startFailover() {
 		childCfg.Transport = tr
 		childCfg.BindAddr = net.JoinHostPort(bindHost, strconv.Itoa(basePort+idx))
 		childCfg.WebPort = 0
+		childCfg.Sniffer = false
 		childCfg.PPROF = false
 		childCfg.GameMode = false
 		// Front listener writes Proxy Protocol v2 directly so real client IP is preserved
@@ -256,6 +258,7 @@ func (s *Server) startFailover() {
 					if s.ctx.Err() != nil {
 						return
 					}
+					time.Sleep(10 * time.Millisecond)
 					continue
 				}
 				go func(in net.Conn) {
@@ -296,6 +299,12 @@ func (s *Server) startFailover() {
 							return
 						}
 					}
+
+					stopClose := context.AfterFunc(s.ctx, func() {
+						_ = in.Close()
+						_ = target.Close()
+					})
+					defer stopClose()
 
 					var wg sync.WaitGroup
 					wg.Add(2)
@@ -381,6 +390,7 @@ func (s *Server) startFailover() {
 						if s.ctx.Err() != nil {
 							return
 						}
+						time.Sleep(10 * time.Millisecond)
 						continue
 					}
 					if n == 0 {
@@ -406,7 +416,7 @@ func (s *Server) startFailover() {
 					key := cliAddr.String() + "|" + dst
 					sessMu.Lock()
 					us, ok := sessions[key]
-					if !ok {
+					if !ok && len(sessions) < 4096 {
 						if ra, rerr := net.ResolveUDPAddr("udp", dst); rerr == nil {
 							if dc, derr := net.DialUDP("udp", nil, ra); derr == nil {
 								us = &udpSession{conn: dc}

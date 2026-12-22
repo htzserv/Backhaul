@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	mrand "math/rand/v2"
 	"net"
 	"sync"
 	"time"
@@ -29,18 +30,22 @@ type ObfsConn struct {
 	maxPad      int
 	checkReplay func([obfsSaltSize]byte) bool
 
-	writeMu sync.Mutex
-	wInit   bool
-	wKey    [32]byte
-	wAEAD   cipher.AEAD
-	wSeq    uint64
+	writeMu   sync.Mutex
+	wInit     bool
+	wKey      [32]byte
+	wAEAD     cipher.AEAD
+	wSeq      uint64
+	wPlainBuf []byte
+	wFrameBuf []byte
 
-	readMu  sync.Mutex
-	rInit   bool
-	rKey    [32]byte
-	rAEAD   cipher.AEAD
-	rSeq    uint64
-	readBuf []byte
+	readMu    sync.Mutex
+	rInit     bool
+	rKey      [32]byte
+	rAEAD     cipher.AEAD
+	rSeq      uint64
+	rCtBuf    []byte
+	rPlainBuf []byte
+	readBuf   []byte
 }
 
 func WrapObfsClient(conn net.Conn, token string, maxPad int) net.Conn {
@@ -171,26 +176,30 @@ func (c *ObfsConn) Write(p []byte) (int, error) {
 
 		padLen := 0
 		if c.maxPad > 0 && len(chunk) < 512 {
-			var rb [1]byte
-			_, _ = io.ReadFull(rand.Reader, rb[:])
-			padLen = 1 + int(rb[0])%c.maxPad
+			padLen = 1 + mrand.IntN(c.maxPad)
 		}
 
-		plain := make([]byte, 2+len(chunk)+padLen)
+		plainNeed := 2 + len(chunk) + padLen
+		if cap(c.wPlainBuf) < plainNeed {
+			c.wPlainBuf = make([]byte, plainNeed)
+		}
+		plain := c.wPlainBuf[:plainNeed]
 		binary.BigEndian.PutUint16(plain[:2], uint16(len(chunk)))
 		copy(plain[2:], chunk)
-		if padLen > 0 {
-			_, _ = io.ReadFull(rand.Reader, plain[2+len(chunk):])
+		for i := 2 + len(chunk); i < plainNeed; i++ {
+			plain[i] = byte(mrand.Uint32())
 		}
 
 		seq := c.wSeq
 		c.wSeq++
-		ct := c.wAEAD.Seal(nil, obfsNonce(seq), plain, nil)
+		frameCap := 2 + plainNeed + c.wAEAD.Overhead()
+		if cap(c.wFrameBuf) < frameCap {
+			c.wFrameBuf = make([]byte, 2, frameCap)
+		}
+		frame := c.wAEAD.Seal(c.wFrameBuf[:2], obfsNonce(seq), plain, nil)
+		ctLen := len(frame) - 2
 		mask := obfsLenMask(&c.wKey, seq)
-
-		frame := make([]byte, 2+len(ct))
-		binary.BigEndian.PutUint16(frame[:2], uint16(len(ct))^mask)
-		copy(frame[2:], ct)
+		binary.BigEndian.PutUint16(frame[:2], uint16(ctLen)^mask)
 
 		if _, err := c.Conn.Write(frame); err != nil {
 			return written, err
@@ -227,15 +236,19 @@ func (c *ObfsConn) Read(p []byte) (int, error) {
 		return 0, fmt.Errorf("obfs: invalid frame length %d", ctLen)
 	}
 
-	ct := make([]byte, ctLen)
+	if cap(c.rCtBuf) < ctLen {
+		c.rCtBuf = make([]byte, ctLen)
+	}
+	ct := c.rCtBuf[:ctLen]
 	if _, err := io.ReadFull(c.Conn, ct); err != nil {
 		return 0, err
 	}
 
-	plain, err := c.rAEAD.Open(nil, obfsNonce(seq), ct, nil)
+	plain, err := c.rAEAD.Open(c.rPlainBuf[:0], obfsNonce(seq), ct, nil)
 	if err != nil {
 		return 0, errors.New("obfs: authentication failed")
 	}
+	c.rPlainBuf = plain
 	if len(plain) < 2 {
 		return 0, errors.New("obfs: truncated frame")
 	}
@@ -254,10 +267,11 @@ func (c *ObfsConn) Read(p []byte) (int, error) {
 
 type obfsListener struct {
 	net.Listener
-	token    string
-	maxPad   int
-	replayMu sync.Mutex
-	seenSalt map[[obfsSaltSize]byte]int64
+	token     string
+	maxPad    int
+	replayMu  sync.Mutex
+	seenSalt  map[[obfsSaltSize]byte]int64
+	lastPrune int64
 }
 
 func ListenObfs(raw net.Listener, token string, maxPad int) net.Listener {
@@ -273,16 +287,22 @@ func (l *obfsListener) checkAndMarkSalt(salt [obfsSaltSize]byte) bool {
 	now := time.Now().Unix()
 	l.replayMu.Lock()
 	defer l.replayMu.Unlock()
-	if len(l.seenSalt) > 1024 {
+	if _, dup := l.seenSalt[salt]; dup {
+		return false
+	}
+	const maxSalts = 8192
+	if len(l.seenSalt) >= 1024 && (now-l.lastPrune >= 30 || len(l.seenSalt) >= maxSalts) {
+		l.lastPrune = now
 		cutoff := now - 300
 		for k, ts := range l.seenSalt {
 			if ts < cutoff {
 				delete(l.seenSalt, k)
 			}
 		}
-	}
-	if _, dup := l.seenSalt[salt]; dup {
-		return false
+		if len(l.seenSalt) >= maxSalts {
+			// Hard cap under flood so unauthenticated probes cannot exhaust RAM or CPU.
+			clear(l.seenSalt)
+		}
 	}
 	l.seenSalt[salt] = now
 	return true

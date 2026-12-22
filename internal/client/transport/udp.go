@@ -116,16 +116,28 @@ func (c *UdpTransport) Restart() {
 
 func (c *UdpTransport) channelDialer() {
 	c.logger.Info("attempting to establish a new control channel connection...")
+	sleepRetry := func() bool {
+		t := time.NewTimer(c.config.RetryInterval)
+		defer t.Stop()
+		select {
+		case <-c.ctx.Done():
+			return false
+		case <-t.C:
+			return true
+		}
+	}
 
 	for {
 		select {
 		case <-c.ctx.Done():
 			return
 		default:
-			tunnelTCPConn, err := network.TcpDialer(c.ctx, c.config.RemoteAddr, "", c.config.DialTimeOut, 30, true, 3, 0, 0, 0)
+			tunnelTCPConn, err := network.TcpDialer(c.ctx, c.config.RemoteAddr, "", c.config.DialTimeOut, 30*time.Second, true, 3, 0, 0, 0)
 			if err != nil {
 				c.logger.Errorf("channel dialer: %v", err)
-				time.Sleep(c.config.RetryInterval)
+				if !sleepRetry() {
+					return
+				}
 				continue
 			}
 
@@ -134,6 +146,9 @@ func (c *UdpTransport) channelDialer() {
 			if err != nil {
 				c.logger.Errorf("failed to send security token: %v", err)
 				tunnelTCPConn.Close()
+				if !sleepRetry() {
+					return
+				}
 				continue
 			}
 
@@ -141,6 +156,9 @@ func (c *UdpTransport) channelDialer() {
 			if err := tunnelTCPConn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
 				c.logger.Errorf("failed to set read deadline: %v", err)
 				tunnelTCPConn.Close()
+				if !sleepRetry() {
+					return
+				}
 				continue
 			}
 
@@ -153,7 +171,9 @@ func (c *UdpTransport) channelDialer() {
 					c.logger.Errorf("failed to receive control channel response: %v", err)
 				}
 				tunnelTCPConn.Close() // Close connection on error or timeout
-				time.Sleep(c.config.RetryInterval)
+				if !sleepRetry() {
+					return
+				}
 				continue
 			}
 			// Resetting the deadline (removes any existing deadline)
@@ -173,7 +193,9 @@ func (c *UdpTransport) channelDialer() {
 			} else {
 				c.logger.Errorf("invalid token received. Expected: %s, Received: %s. Retrying...", c.config.Token, message)
 				tunnelTCPConn.Close() // Close connection if the token is invalid
-				time.Sleep(c.config.RetryInterval)
+				if !sleepRetry() {
+					return
+				}
 				continue
 			}
 		}
@@ -227,7 +249,11 @@ func (c *UdpTransport) poolMaintainer() {
 			atomic.StoreInt32(&poolConnectionsSum, 0)                                   // Reset
 
 			// Dynamically adjust the pool size based on current connections
-			if (loadConnections + a) > poolConnectionsAvg*b {
+			maxPoolSize := c.config.ConnPoolSize * 8
+			if maxPoolSize < 128 {
+				maxPoolSize = 128
+			}
+			if (loadConnections+a) > poolConnectionsAvg*b && newPoolSize < maxPoolSize {
 				c.logger.Debugf("increasing pool size: %d -> %d, avg pool conn: %d, avg load conn: %d", newPoolSize, newPoolSize+1, poolConnectionsAvg, loadConnections)
 				newPoolSize++
 
@@ -237,8 +263,11 @@ func (c *UdpTransport) poolMaintainer() {
 				c.logger.Debugf("decreasing pool size: %d -> %d, avg pool conn: %d, avg load conn: %d", newPoolSize, newPoolSize-1, poolConnectionsAvg, loadConnections)
 				newPoolSize--
 
-				// send a signal to controlFlow
-				c.controlFlow <- struct{}{}
+				// Non-blocking signal to controlFlow (prevents permanent deadlock when idle)
+				select {
+				case c.controlFlow <- struct{}{}:
+				default:
+				}
 			}
 		}
 	}
@@ -263,7 +292,11 @@ func (c *UdpTransport) channelHandler() {
 					}
 					return
 				}
-				msgChan <- msg
+				select {
+				case msgChan <- msg:
+				case <-c.ctx.Done():
+					return
+				}
 			}
 		}
 	}()
@@ -403,6 +436,7 @@ func (c *UdpTransport) localDialer(remoteAddr string, port int, tunConn *net.UDP
 	remoteConn, err := net.DialUDP("udp", nil, remoteResolvedAddr)
 	if err != nil {
 		c.logger.Errorf("failed to dial remote UDP address: %v", err)
+		return
 	}
 
 	defer remoteConn.Close()
@@ -459,6 +493,8 @@ func (c *UdpTransport) udpCopy(srcConn, dstConn *net.UDPConn, port int) {
 			c.usageMonitor.AddOrUpdatePort(port, uint64(totalWritten))
 		}
 
-		c.logger.Debugf("forwarded %d bytes from %s to %s", n, srcConn.LocalAddr().String(), dstConn.RemoteAddr().String())
+		if c.logger.IsLevelEnabled(logrus.DebugLevel) {
+			c.logger.Debugf("forwarded %d bytes from %s to %s", n, srcConn.LocalAddr().String(), dstConn.RemoteAddr().String())
+		}
 	}
 }

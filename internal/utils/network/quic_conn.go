@@ -180,9 +180,11 @@ type QUICClientConfig struct {
 // automatically re-dialing if the connection drops or the port-hopping window rotates.
 type QUICClient struct {
 	cfg        QUICClientConfig
+	dialMu     sync.Mutex
 	mu         sync.Mutex
 	conn       quic.Connection
 	activeAddr string
+	draining   []quic.Connection
 }
 
 func NewQUICClient(cfg QUICClientConfig) *QUICClient {
@@ -194,9 +196,16 @@ func (qc *QUICClient) Close() {
 	c := qc.conn
 	qc.conn = nil
 	qc.activeAddr = ""
+	oldList := qc.draining
+	qc.draining = nil
 	qc.mu.Unlock()
 	if c != nil {
 		_ = c.CloseWithError(0, "shutdown")
+	}
+	for _, dc := range oldList {
+		if dc != nil && dc != c {
+			_ = dc.CloseWithError(0, "shutdown")
+		}
 	}
 }
 
@@ -220,10 +229,6 @@ func (qc *QUICClient) resolveTarget() (string, string, error) {
 }
 
 func (qc *QUICClient) Dial(ctx context.Context) (net.Conn, error) {
-	targetAddr, sni, err := qc.resolveTarget()
-	if err != nil {
-		return nil, err
-	}
 	dialCtx := ctx
 	var cancel context.CancelFunc
 	if qc.cfg.DialTimeout > 0 {
@@ -231,15 +236,32 @@ func (qc *QUICClient) Dial(ctx context.Context) (net.Conn, error) {
 		defer cancel()
 	}
 
+	// Fast path: reuse healthy existing QUIC connection without killing live streams.
 	qc.mu.Lock()
 	cur := qc.conn
-	curAddr := qc.activeAddr
 	qc.mu.Unlock()
-
-	if cur != nil && cur.Context().Err() == nil && curAddr == targetAddr {
+	if cur != nil && cur.Context().Err() == nil {
 		if stream, serr := cur.OpenStreamSync(dialCtx); serr == nil {
 			return &quicStreamConn{stream: stream, conn: cur, closeConn: false}, nil
 		}
+	}
+
+	// Serialize redials so concurrent pool workers don't dial simultaneously and overwrite each other.
+	qc.dialMu.Lock()
+	defer qc.dialMu.Unlock()
+
+	qc.mu.Lock()
+	cur = qc.conn
+	qc.mu.Unlock()
+	if cur != nil && cur.Context().Err() == nil {
+		if stream, serr := cur.OpenStreamSync(dialCtx); serr == nil {
+			return &quicStreamConn{stream: stream, conn: cur, closeConn: false}, nil
+		}
+	}
+
+	targetAddr, sni, err := qc.resolveTarget()
+	if err != nil {
+		return nil, err
 	}
 
 	tlsCfg := &tls.Config{
@@ -261,10 +283,18 @@ func (qc *QUICClient) Dial(ctx context.Context) (net.Conn, error) {
 	old := qc.conn
 	qc.conn = newConn
 	qc.activeAddr = targetAddr
-	qc.mu.Unlock()
-	if old != nil && old != newConn {
-		_ = old.CloseWithError(0, "rotated")
+	// Prune dead draining connections and let old drain gracefully instead of nuking live streams.
+	kept := qc.draining[:0]
+	for _, dc := range qc.draining {
+		if dc != nil && dc.Context().Err() == nil {
+			kept = append(kept, dc)
+		}
 	}
+	if old != nil && old != newConn && old.Context().Err() == nil {
+		kept = append(kept, old)
+	}
+	qc.draining = kept
+	qc.mu.Unlock()
 	return &quicStreamConn{stream: stream, conn: newConn, closeConn: false}, nil
 }
 

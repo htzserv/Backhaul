@@ -233,7 +233,11 @@ func (c *TcpTransport) poolMaintainer() {
 			atomic.StoreInt32(&poolConnectionsSum, 0)                                   // Reset
 
 			// Dynamically adjust the pool size based on current connections
-			if (loadConnections + a) > poolConnectionsAvg*b {
+			maxPoolSize := c.config.ConnPoolSize * 8
+			if maxPoolSize < 128 {
+				maxPoolSize = 128
+			}
+			if (loadConnections+a) > poolConnectionsAvg*b && newPoolSize < maxPoolSize {
 				c.logger.Debugf("increasing pool size: %d -> %d, avg pool conn: %d, avg load conn: %d", newPoolSize, newPoolSize+1, poolConnectionsAvg, loadConnections)
 				newPoolSize++
 
@@ -243,8 +247,11 @@ func (c *TcpTransport) poolMaintainer() {
 				c.logger.Debugf("decreasing pool size: %d -> %d, avg pool conn: %d, avg load conn: %d", newPoolSize, newPoolSize-1, poolConnectionsAvg, loadConnections)
 				newPoolSize--
 
-				// send a signal to controlFlow
-				c.controlFlow <- struct{}{}
+				// Non-blocking signal to controlFlow
+				select {
+				case c.controlFlow <- struct{}{}:
+				default:
+				}
 			}
 		}
 	}
@@ -269,7 +276,11 @@ func (c *TcpTransport) channelHandler() {
 					}
 					return
 				}
-				msgChan <- msg
+				select {
+				case msgChan <- msg:
+				case <-c.ctx.Done():
+					return
+				}
 			}
 		}
 	}()
@@ -334,8 +345,10 @@ func (c *TcpTransport) tunnelDialer() {
 	// Increment active connections counter
 	atomic.AddInt32(&c.poolConnections, 1)
 
+	stopClose := context.AfterFunc(c.ctx, func() { _ = tcpConn.Close() })
 	// Attempt to receive the remote address from the tunnel server
 	remoteAddr, transport, err := utils.ReceiveBinaryTransportString(tcpConn)
+	stopClose()
 
 	// Decrement active connections after successful or failed connection
 	atomic.AddInt32(&c.poolConnections, -1)

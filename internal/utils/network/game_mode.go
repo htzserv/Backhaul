@@ -112,7 +112,15 @@ func newGameAEAD(token string) (cipher.AEAD, error) {
 }
 
 func sealGameDatagram(aead cipher.AEAD, pktType byte, epoch uint32, seq uint64, flowID uint32, targetPort uint16, payload []byte) []byte {
-	plain := make([]byte, gameHdrLen+len(payload))
+	ns := aead.NonceSize()
+	plainLen := gameHdrLen + len(payload)
+	var plainStack [1600]byte
+	var plain []byte
+	if plainLen <= len(plainStack) {
+		plain = plainStack[:plainLen]
+	} else {
+		plain = make([]byte, plainLen)
+	}
 	plain[0] = pktType
 	binary.BigEndian.PutUint32(plain[1:5], epoch)
 	binary.BigEndian.PutUint64(plain[5:13], seq)
@@ -120,9 +128,9 @@ func sealGameDatagram(aead cipher.AEAD, pktType byte, epoch uint32, seq uint64, 
 	binary.BigEndian.PutUint16(plain[17:19], targetPort)
 	copy(plain[gameHdrLen:], payload)
 
-	nonce := make([]byte, aead.NonceSize())
-	_, _ = rand.Read(nonce)
-	return aead.Seal(nonce, nonce, plain, nil)
+	out := make([]byte, ns, ns+plainLen+aead.Overhead())
+	_, _ = rand.Read(out[:ns])
+	return aead.Seal(out, out[:ns], plain, nil)
 }
 
 func openGameDatagram(aead cipher.AEAD, raw []byte) (pktType byte, epoch uint32, seq uint64, flowID uint32, targetPort uint16, payload []byte, ok bool) {
@@ -424,8 +432,20 @@ func StartGameModeClient(ctx context.Context, cfg GameModeConfig, logger *logrus
 	var seqCounter atomic.Uint64
 	var beaconSeq atomic.Uint64
 	var upDedup gameDedup
+	type gameFlowKey struct {
+		epoch  uint32
+		flowID uint32
+	}
 	var flowMu sync.Mutex
-	flowConns := map[uint32]*net.UDPConn{}
+	flowConns := map[gameFlowKey]*net.UDPConn{}
+	context.AfterFunc(ctx, func() {
+		flowMu.Lock()
+		for k, c := range flowConns {
+			_ = c.Close()
+			delete(flowConns, k)
+		}
+		flowMu.Unlock()
+	})
 
 	sendToAllCarriers := func(pkt []byte) {
 		for _, c := range carrierConns {
@@ -470,9 +490,10 @@ func StartGameModeClient(ctx context.Context, cfg GameModeConfig, logger *logrus
 				if !ok || pktType != gamePktUp || !upDedup.accept(ep, seq) {
 					continue
 				}
+				fk := gameFlowKey{epoch: ep, flowID: flowID}
 				flowMu.Lock()
-				lc, exists := flowConns[flowID]
-				if !exists {
+				lc, exists := flowConns[fk]
+				if !exists && len(flowConns) < 4096 {
 					dstHost := targetHostByPort[targetPort]
 					if dstHost == "" {
 						dstHost = "127.0.0.1"
@@ -481,11 +502,13 @@ func StartGameModeClient(ctx context.Context, cfg GameModeConfig, logger *logrus
 					if err == nil {
 						if dconn, derr := net.DialUDP("udp", nil, dst); derr == nil {
 							lc = dconn
-							flowConns[flowID] = lc
-							go func(fid uint32, c *net.UDPConn) {
+							flowConns[fk] = lc
+							go func(key gameFlowKey, c *net.UDPConn) {
 								defer func() {
 									flowMu.Lock()
-									delete(flowConns, fid)
+									if flowConns[key] == c {
+										delete(flowConns, key)
+									}
 									flowMu.Unlock()
 									c.Close()
 								}()
@@ -496,10 +519,10 @@ func StartGameModeClient(ctx context.Context, cfg GameModeConfig, logger *logrus
 									if rerr != nil {
 										return
 									}
-									respPkt := sealGameDatagram(aead, gamePktDown, cliEpoch, seqCounter.Add(1), fid, 0, rb[:rn])
+									respPkt := sealGameDatagram(aead, gamePktDown, cliEpoch, seqCounter.Add(1), key.flowID, 0, rb[:rn])
 									sendToAllCarriers(respPkt)
 								}
-							}(flowID, lc)
+							}(fk, lc)
 						}
 					}
 				}

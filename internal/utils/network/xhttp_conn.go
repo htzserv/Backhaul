@@ -57,13 +57,19 @@ type XHTTPSharedClients struct {
 }
 
 func NewXHTTPSharedClients(cfg XHTTPDialConfig) (*XHTTPSharedClients, error) {
-	dialTarget := cfg.RemoteAddr
+	remotePort := ""
 	if cfg.EdgeIP != "" {
 		_, port, err := net.SplitHostPort(cfg.RemoteAddr)
 		if err != nil {
 			return nil, fmt.Errorf("invalid remote_addr: %w", err)
 		}
-		dialTarget = net.JoinHostPort(PickEdgeIP(cfg.EdgeIP), port)
+		remotePort = port
+	}
+	pickTarget := func() string {
+		if cfg.EdgeIP != "" {
+			return net.JoinHostPort(PickEdgeIP(cfg.EdgeIP), remotePort)
+		}
+		return cfg.RemoteAddr
 	}
 
 	hostHeader := cfg.HostHeader
@@ -82,7 +88,7 @@ func NewXHTTPSharedClients(cfg XHTTPDialConfig) (*XHTTPSharedClients, error) {
 	if cfg.TLS {
 		h2t := &http2.Transport{
 			DialTLSContext: func(dCtx context.Context, _, _ string, _ *tls.Config) (net.Conn, error) {
-				raw, err := TcpDialer(dCtx, dialTarget, "", cfg.DialTimeout, cfg.KeepAlive, cfg.NoDelay, 2, 0, 0, 0)
+				raw, err := TcpDialer(dCtx, pickTarget(), "", cfg.DialTimeout, cfg.KeepAlive, cfg.NoDelay, 2, 0, 0, 0)
 				if err != nil {
 					return nil, err
 				}
@@ -97,7 +103,7 @@ func NewXHTTPSharedClients(cfg XHTTPDialConfig) (*XHTTPSharedClients, error) {
 
 		h1t := &http.Transport{
 			DialTLSContext: func(dCtx context.Context, _, _ string) (net.Conn, error) {
-				raw, err := TcpDialer(dCtx, dialTarget, "", cfg.DialTimeout, cfg.KeepAlive, cfg.NoDelay, 2, 0, 0, 0)
+				raw, err := TcpDialer(dCtx, pickTarget(), "", cfg.DialTimeout, cfg.KeepAlive, cfg.NoDelay, 2, 0, 0, 0)
 				if err != nil {
 					return nil, err
 				}
@@ -113,7 +119,7 @@ func NewXHTTPSharedClients(cfg XHTTPDialConfig) (*XHTTPSharedClients, error) {
 	} else {
 		h1t := &http.Transport{
 			DialContext: func(dCtx context.Context, _, _ string) (net.Conn, error) {
-				return TcpDialer(dCtx, dialTarget, "", cfg.DialTimeout, cfg.KeepAlive, cfg.NoDelay, 2, 0, 0, 0)
+				return TcpDialer(dCtx, pickTarget(), "", cfg.DialTimeout, cfg.KeepAlive, cfg.NoDelay, 2, 0, 0, 0)
 			},
 			MaxIdleConns:        64,
 			MaxIdleConnsPerHost: 32,
@@ -182,9 +188,11 @@ type XHTTPClientConn struct {
 
 	readDeadlineMu  sync.Mutex
 	readTimer       *time.Timer
+	readGen         uint64
 	readTimedOut    atomic.Bool
 	writeDeadlineMu sync.Mutex
 	writeTimer      *time.Timer
+	writeGen        uint64
 	writeTimedOut   atomic.Bool
 }
 
@@ -518,6 +526,8 @@ func (c *XHTTPClientConn) SetDeadline(t time.Time) error {
 func (c *XHTTPClientConn) SetReadDeadline(t time.Time) error {
 	c.readDeadlineMu.Lock()
 	defer c.readDeadlineMu.Unlock()
+	c.readGen++
+	gen := c.readGen
 	if c.readTimer != nil {
 		c.readTimer.Stop()
 		c.readTimer = nil
@@ -533,7 +543,13 @@ func (c *XHTTPClientConn) SetReadDeadline(t time.Time) error {
 		return nil
 	}
 	c.readTimer = time.AfterFunc(d, func() {
+		c.readDeadlineMu.Lock()
+		if c.readGen != gen {
+			c.readDeadlineMu.Unlock()
+			return
+		}
 		c.readTimedOut.Store(true)
+		c.readDeadlineMu.Unlock()
 		_ = c.downBody.Close()
 	})
 	return nil
@@ -542,6 +558,8 @@ func (c *XHTTPClientConn) SetReadDeadline(t time.Time) error {
 func (c *XHTTPClientConn) SetWriteDeadline(t time.Time) error {
 	c.writeDeadlineMu.Lock()
 	defer c.writeDeadlineMu.Unlock()
+	c.writeGen++
+	gen := c.writeGen
 	if c.writeTimer != nil {
 		c.writeTimer.Stop()
 		c.writeTimer = nil
@@ -550,19 +568,28 @@ func (c *XHTTPClientConn) SetWriteDeadline(t time.Time) error {
 	if t.IsZero() {
 		return nil
 	}
+	fire := func() {
+		if c.upWriter != nil {
+			_ = c.upWriter.CloseWithError(os.ErrDeadlineExceeded)
+		} else {
+			c.cancel()
+		}
+	}
 	d := time.Until(t)
 	if d <= 0 {
 		c.writeTimedOut.Store(true)
-		if c.upWriter != nil {
-			_ = c.upWriter.CloseWithError(os.ErrDeadlineExceeded)
-		}
+		fire()
 		return nil
 	}
 	c.writeTimer = time.AfterFunc(d, func() {
-		c.writeTimedOut.Store(true)
-		if c.upWriter != nil {
-			_ = c.upWriter.CloseWithError(os.ErrDeadlineExceeded)
+		c.writeDeadlineMu.Lock()
+		if c.writeGen != gen {
+			c.writeDeadlineMu.Unlock()
+			return
 		}
+		c.writeTimedOut.Store(true)
+		c.writeDeadlineMu.Unlock()
+		fire()
 	})
 	return nil
 }
@@ -587,9 +614,11 @@ type serverXHTTPSession struct {
 
 	readDeadlineMu  sync.Mutex
 	readTimer       *time.Timer
+	readGen         uint64
 	readTimedOut    atomic.Bool
 	writeDeadlineMu sync.Mutex
 	writeTimer      *time.Timer
+	writeGen        uint64
 	writeTimedOut   atomic.Bool
 }
 
@@ -635,6 +664,20 @@ func (s *serverXHTTPSession) Write(b []byte) (int, error) {
 func (s *serverXHTTPSession) Close() error {
 	s.closeOnce.Do(func() {
 		s.closed.Store(true)
+		s.readDeadlineMu.Lock()
+		s.readGen++
+		if s.readTimer != nil {
+			s.readTimer.Stop()
+			s.readTimer = nil
+		}
+		s.readDeadlineMu.Unlock()
+		s.writeDeadlineMu.Lock()
+		s.writeGen++
+		if s.writeTimer != nil {
+			s.writeTimer.Stop()
+			s.writeTimer = nil
+		}
+		s.writeDeadlineMu.Unlock()
 		_ = s.downWriter.Close()
 		_ = s.downReader.Close()
 		_ = s.upWriter.Close()
@@ -654,6 +697,8 @@ func (s *serverXHTTPSession) SetDeadline(t time.Time) error {
 func (s *serverXHTTPSession) SetReadDeadline(t time.Time) error {
 	s.readDeadlineMu.Lock()
 	defer s.readDeadlineMu.Unlock()
+	s.readGen++
+	gen := s.readGen
 	if s.readTimer != nil {
 		s.readTimer.Stop()
 		s.readTimer = nil
@@ -669,7 +714,13 @@ func (s *serverXHTTPSession) SetReadDeadline(t time.Time) error {
 		return nil
 	}
 	s.readTimer = time.AfterFunc(d, func() {
+		s.readDeadlineMu.Lock()
+		if s.readGen != gen {
+			s.readDeadlineMu.Unlock()
+			return
+		}
 		s.readTimedOut.Store(true)
+		s.readDeadlineMu.Unlock()
 		_ = s.upReader.CloseWithError(os.ErrDeadlineExceeded)
 	})
 	return nil
@@ -678,6 +729,8 @@ func (s *serverXHTTPSession) SetReadDeadline(t time.Time) error {
 func (s *serverXHTTPSession) SetWriteDeadline(t time.Time) error {
 	s.writeDeadlineMu.Lock()
 	defer s.writeDeadlineMu.Unlock()
+	s.writeGen++
+	gen := s.writeGen
 	if s.writeTimer != nil {
 		s.writeTimer.Stop()
 		s.writeTimer = nil
@@ -693,7 +746,13 @@ func (s *serverXHTTPSession) SetWriteDeadline(t time.Time) error {
 		return nil
 	}
 	s.writeTimer = time.AfterFunc(d, func() {
+		s.writeDeadlineMu.Lock()
+		if s.writeGen != gen {
+			s.writeDeadlineMu.Unlock()
+			return
+		}
 		s.writeTimedOut.Store(true)
+		s.writeDeadlineMu.Unlock()
 		_ = s.downWriter.CloseWithError(os.ErrDeadlineExceeded)
 	})
 	return nil
@@ -799,6 +858,16 @@ func (h *XHTTPServerHandler) reapStaleSessions(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
+			h.mu.Lock()
+			var all []*serverXHTTPSession
+			for id, s := range h.sessions {
+				delete(h.sessions, id)
+				all = append(all, s)
+			}
+			h.mu.Unlock()
+			for _, s := range all {
+				_ = s.Close()
+			}
 			return
 		case <-ticker.C:
 			now := time.Now()
@@ -887,6 +956,11 @@ func (h *XHTTPServerHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer h.removeSession(sessionID)
+		// Unblock downReader.Read immediately if the client drops the GET stream in packet-up mode.
+		stopReq := context.AfterFunc(r.Context(), func() {
+			h.removeSession(sessionID)
+		})
+		defer stopReq()
 
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")

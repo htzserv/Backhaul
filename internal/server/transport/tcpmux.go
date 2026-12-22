@@ -2,6 +2,7 @@ package transport
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"runtime"
@@ -237,25 +238,39 @@ func (s *TcpMuxTransport) channelHandler() {
 	messageChan := make(chan byte, 1)
 
 	go func() {
-		message, err := utils.ReceiveBinaryByte(s.controlChannel)
-		if err != nil {
-			if s.cancel != nil {
-				s.logger.Error("failed to read from channel connection. ", err)
-				go s.Restart()
+		for {
+			select {
+			case <-s.ctx.Done():
+				return
+			default:
+				message, err := utils.ReceiveBinaryByte(s.controlChannel)
+				if err != nil {
+					if s.ctx.Err() == nil {
+						s.logger.Error("failed to read from channel connection. ", err)
+						go s.Restart()
+					}
+					return
+				}
+				select {
+				case messageChan <- message:
+				case <-s.ctx.Done():
+					return
+				}
 			}
-			return
 		}
-		messageChan <- message
 	}()
 
 	for {
 		select {
 		case <-s.ctx.Done():
+			_ = s.controlChannel.SetWriteDeadline(time.Now().Add(400 * time.Millisecond))
 			_ = utils.SendBinaryByte(s.controlChannel, utils.SG_Closed)
 			return
 
 		case <-s.reqNewConnChan:
+			_ = s.controlChannel.SetWriteDeadline(time.Now().Add(5 * time.Second))
 			err := utils.SendBinaryByte(s.controlChannel, utils.SG_Chan)
+			_ = s.controlChannel.SetWriteDeadline(time.Time{})
 			if err != nil {
 				s.logger.Error("failed to send request new connection signal. ", err)
 				go s.Restart()
@@ -263,7 +278,9 @@ func (s *TcpMuxTransport) channelHandler() {
 			}
 
 		case <-ticker.C:
+			_ = s.controlChannel.SetWriteDeadline(time.Now().Add(5 * time.Second))
 			err := utils.SendBinaryByte(s.controlChannel, utils.SG_HB)
+			_ = s.controlChannel.SetWriteDeadline(time.Time{})
 			if err != nil {
 				s.logger.Error("failed to send heartbeat signal")
 				go s.Restart()
@@ -319,7 +336,11 @@ func (s *TcpMuxTransport) acceptTunnelConn(listener net.Listener) {
 			s.logger.Debugf("waiting for accept incoming tunnel connection on %s", listener.Addr().String())
 			conn, err := listener.Accept()
 			if err != nil {
+				if errors.Is(err, net.ErrClosed) || s.ctx.Err() != nil {
+					return
+				}
 				s.logger.Debugf("failed to accept tunnel connection on %s: %v", listener.Addr().String(), err)
+				time.Sleep(10 * time.Millisecond)
 				continue
 			}
 
@@ -471,7 +492,7 @@ func (s *TcpMuxTransport) parsePortMappings() {
 			} else {
 				// Handle single local port case
 				port, err := strconv.Atoi(localPortOrRange)
-				if err == nil && port > 1 && port < 65535 { // format port=remoteAddress
+				if err == nil && port >= 1 && port <= 65535 { // format port=remoteAddress
 					localAddr = fmt.Sprintf(":%d", port)
 				} else {
 					localAddr = localPortOrRange // format ip:port=remoteAddress
@@ -511,7 +532,11 @@ func (s *TcpMuxTransport) acceptLocalConn(listener net.Listener, remoteAddr stri
 		default:
 			conn, err := listener.Accept()
 			if err != nil {
+				if errors.Is(err, net.ErrClosed) || s.ctx.Err() != nil {
+					return
+				}
 				s.logger.Debugf("failed to accept connection on %s: %v", listener.Addr().String(), err)
+				time.Sleep(10 * time.Millisecond)
 				continue
 			}
 
@@ -576,17 +601,27 @@ func (s *TcpMuxTransport) handleLoop() {
 
 func (s *TcpMuxTransport) handleSession(session *smux.Session) {
 	counter := make(chan struct{}, s.config.MuxCon)
-	defer session.Close()
-	defer close(counter)
+	defer func() {
+		atomic.AddInt32(&s.sessionCounter, -1)
+		_ = session.Close()
+	}()
 
 	for {
-		// +1 for mux connection counter
-		counter <- struct{}{}
-
 		select {
 		case <-s.ctx.Done():
 			return
+		case <-session.CloseChan():
+			return
+		case counter <- struct{}{}:
+		}
 
+		select {
+		case <-s.ctx.Done():
+			<-counter
+			return
+		case <-session.CloseChan():
+			<-counter
+			return
 		case incomingConn := <-s.localChannel:
 			if time.Now().UnixMilli()-incomingConn.timeCreated > 3000 { // 3000ms
 				s.logger.Debugf("timeouted local connection: %d ms", time.Now().UnixMilli()-incomingConn.timeCreated)
@@ -600,24 +635,34 @@ func (s *TcpMuxTransport) handleSession(session *smux.Session) {
 
 			stream, err := session.OpenStream()
 			if err != nil {
+				<-counter
 				s.handleSessionError(&incomingConn, err)
 				return
 			}
 
 			// Send the target port over the tunnel connection
-			if err := utils.SendBinaryString(stream, incomingConn.remoteAddr); err != nil {
+			_ = stream.SetWriteDeadline(time.Now().Add(5 * time.Second))
+			err = utils.SendBinaryString(stream, incomingConn.remoteAddr)
+			_ = stream.SetWriteDeadline(time.Time{})
+			if err != nil {
 				s.logger.Tracef("failed to send address over stream: %v", err)
-				// Put local connection back to local channel
-				s.localChannel <- incomingConn
+				_ = stream.Close()
+				<-counter
+				select {
+				case s.localChannel <- incomingConn:
+				default:
+					incomingConn.conn.Close()
+					atomic.AddInt32(&s.streamCounter, -1)
+				}
 				continue
 			}
 
 			// Handle data exchange between connections
-			go func() {
-				handlers.TCPConnectionHandler(s.ctx, s.config.ProxyProtocol, incomingConn.conn, stream, s.logger, s.usageMonitor, handlers.LocalPortOf(incomingConn.conn), s.config.Sniffer)
+			go func(lc LocalTCPConn, st *smux.Stream) {
+				handlers.TCPConnectionHandler(s.ctx, s.config.ProxyProtocol, lc.conn, st, s.logger, s.usageMonitor, handlers.LocalPortOf(lc.conn), s.config.Sniffer)
 				atomic.AddInt32(&s.streamCounter, -1)
 				<-counter // read signal from the channel
-			}()
+			}(incomingConn, stream)
 		}
 	}
 }
@@ -625,11 +670,13 @@ func (s *TcpMuxTransport) handleSession(session *smux.Session) {
 func (s *TcpMuxTransport) handleSessionError(incomingConn *LocalTCPConn, err error) {
 	s.logger.Tracef("failed to handle session: %v", err)
 
-	// decrease session value
-	atomic.AddInt32(&s.sessionCounter, -1)
-
-	// Put local connection back to local channel
-	s.localChannel <- *incomingConn
+	// Put local connection back to local channel without blocking
+	select {
+	case s.localChannel <- *incomingConn:
+	default:
+		incomingConn.conn.Close()
+		atomic.AddInt32(&s.streamCounter, -1)
+	}
 
 	// Attempt to request a new connection
 	select {

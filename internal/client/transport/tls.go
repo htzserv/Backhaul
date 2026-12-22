@@ -263,12 +263,19 @@ func (c *TlsClientTransport) poolMaintainer() {
 			poolConnectionsAvg := (int(atomic.LoadInt32(&poolConnectionsSum)) + 9) / 10
 			atomic.StoreInt32(&poolConnectionsSum, 0)
 
-			if (loadConnections + a) > poolConnectionsAvg*b {
+			maxPoolSize := c.config.ConnPoolSize * 8
+			if maxPoolSize < 128 {
+				maxPoolSize = 128
+			}
+			if (loadConnections+a) > poolConnectionsAvg*b && newPoolSize < maxPoolSize {
 				newPoolSize++
 				go c.tunnelDialer()
 			} else if float64(loadConnections+x) < float64(poolConnectionsAvg)*y && newPoolSize > c.config.ConnPoolSize {
 				newPoolSize--
-				c.controlFlow <- struct{}{}
+				select {
+				case c.controlFlow <- struct{}{}:
+				default:
+				}
 			}
 		}
 	}
@@ -299,7 +306,11 @@ func (c *TlsClientTransport) channelHandler() {
 					}
 					return
 				}
-				msgChan <- msg
+				select {
+				case msgChan <- msg:
+				case <-c.ctx.Done():
+					return
+				}
 			}
 		}
 	}()
@@ -354,28 +365,35 @@ func (c *TlsClientTransport) tunnelDialer() {
 			conn.Close()
 			return
 		}
+		stopClose := context.AfterFunc(c.ctx, func() { _ = session.Close() })
+		defer stopClose()
+		defer session.Close()
 		for {
 			select {
 			case <-c.ctx.Done():
-				session.Close()
 				return
 			default:
 				stream, err := session.AcceptStream()
 				if err != nil {
-					session.Close()
 					return
 				}
-				remoteAddr, err := utils.ReceiveBinaryString(stream)
-				if err != nil {
-					stream.Close()
-					continue
-				}
-				go c.localDialer(stream, remoteAddr)
+				go func(st *smux.Stream) {
+					_ = st.SetReadDeadline(time.Now().Add(8 * time.Second))
+					remoteAddr, err := utils.ReceiveBinaryString(st)
+					_ = st.SetReadDeadline(time.Time{})
+					if err != nil {
+						_ = st.Close()
+						return
+					}
+					c.localDialer(st, remoteAddr)
+				}(stream)
 			}
 		}
 	}
 
+	stopClose := context.AfterFunc(c.ctx, func() { _ = conn.Close() })
 	remoteAddr, transport, err := utils.ReceiveBinaryTransportString(conn)
+	stopClose()
 	atomic.AddInt32(&c.poolConnections, -1)
 	if err != nil {
 		conn.Close()

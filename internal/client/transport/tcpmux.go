@@ -249,7 +249,11 @@ func (c *TcpMuxTransport) poolMaintainer() {
 			atomic.StoreInt32(&poolConnectionsSum, 0)                                   // Reset
 
 			// Dynamically adjust the pool size based on current connections
-			if (loadConnections + a) > poolConnectionsAvg*b {
+			maxPoolSize := c.config.ConnPoolSize * 8
+			if maxPoolSize < 128 {
+				maxPoolSize = 128
+			}
+			if (loadConnections+a) > poolConnectionsAvg*b && newPoolSize < maxPoolSize {
 				c.logger.Debugf("increasing pool size: %d -> %d, avg pool conn: %d, avg load conn: %d", newPoolSize, newPoolSize+1, poolConnectionsAvg, loadConnections)
 				newPoolSize++
 
@@ -259,8 +263,11 @@ func (c *TcpMuxTransport) poolMaintainer() {
 				c.logger.Debugf("decreasing pool size: %d -> %d, avg pool conn: %d, avg load conn: %d", newPoolSize, newPoolSize-1, poolConnectionsAvg, loadConnections)
 				newPoolSize--
 
-				// send a signal to controlFlow
-				c.controlFlow <- struct{}{}
+				// Non-blocking signal to controlFlow
+				select {
+				case c.controlFlow <- struct{}{}:
+				default:
+				}
 			}
 		}
 	}
@@ -285,7 +292,11 @@ func (c *TcpMuxTransport) channelHandler() {
 					}
 					return
 				}
-				msgChan <- msg
+				select {
+				case msgChan <- msg:
+				case <-c.ctx.Done():
+					return
+				}
 			}
 		}
 	}()
@@ -354,8 +365,12 @@ func (c *TcpMuxTransport) handleSession(tunnelConn net.Conn) {
 	session, err := smux.Server(tunnelConn, c.smuxConfig)
 	if err != nil {
 		c.logger.Errorf("failed to create mux session: %v", err)
+		_ = tunnelConn.Close()
 		return
 	}
+	stopClose := context.AfterFunc(c.ctx, func() { _ = session.Close() })
+	defer stopClose()
+	defer session.Close()
 
 	for {
 		select {
@@ -365,18 +380,20 @@ func (c *TcpMuxTransport) handleSession(tunnelConn net.Conn) {
 			stream, err := session.AcceptStream()
 			if err != nil {
 				c.logger.Trace("session is closed: ", err)
-				session.Close()
 				return
 			}
 
-			remoteAddr, err := utils.ReceiveBinaryString(stream)
-			if err != nil {
-				c.logger.Errorf("unable to get port from stream connection %s: %v", tunnelConn.RemoteAddr().String(), err)
-				stream.Close()
-				continue
-			}
-
-			go c.localDialer(stream, remoteAddr)
+			go func(st *smux.Stream) {
+				_ = st.SetReadDeadline(time.Now().Add(8 * time.Second))
+				remoteAddr, err := utils.ReceiveBinaryString(st)
+				_ = st.SetReadDeadline(time.Time{})
+				if err != nil {
+					c.logger.Errorf("unable to get port from stream connection %s: %v", tunnelConn.RemoteAddr().String(), err)
+					_ = st.Close()
+					return
+				}
+				c.localDialer(st, remoteAddr)
+			}(stream)
 		}
 	}
 }

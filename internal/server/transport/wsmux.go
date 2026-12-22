@@ -2,6 +2,7 @@ package transport
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -204,13 +205,15 @@ func (s *WsMuxTransport) tunnelListener() {
 	upgrader := websocket.Upgrader{
 		ReadBufferSize:   32 * 1024,
 		WriteBufferSize:  32 * 1024,
+		WriteBufferPool:  &sync.Pool{},
 		HandshakeTimeout: 30 * time.Second,
 		CheckOrigin:      func(r *http.Request) bool { return true },
 	}
 
 	server := &http.Server{
-		Addr:        addr,
-		IdleTimeout: 0,
+		Addr:              addr,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       0,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Header.Get("Authorization") != fmt.Sprintf("Bearer %v", s.config.Token) {
 				http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -385,6 +388,10 @@ func (s *WsMuxTransport) localListener(localAddr, remoteAddr string) {
 			default:
 				conn, err := listener.Accept()
 				if err != nil {
+					if errors.Is(err, net.ErrClosed) || s.ctx.Err() != nil {
+						return
+					}
+					time.Sleep(10 * time.Millisecond)
 					continue
 				}
 				if tcpConn, ok := conn.(*net.TCPConn); ok {
@@ -425,12 +432,24 @@ func (s *WsMuxTransport) handleLoop() {
 
 func (s *WsMuxTransport) handleSession(session *smux.Session) {
 	counter := make(chan struct{}, s.config.MuxCon)
-	defer session.Close()
+	defer func() {
+		atomic.AddInt32(&s.sessionCounter, -1)
+		_ = session.Close()
+	}()
 
 	for {
-		counter <- struct{}{}
 		select {
 		case <-s.ctx.Done():
+			return
+		case <-session.CloseChan():
+			return
+		case counter <- struct{}{}:
+		}
+		select {
+		case <-s.ctx.Done():
+			<-counter
+			return
+		case <-session.CloseChan():
 			<-counter
 			return
 		case incomingConn := <-s.localChannel:
@@ -442,12 +461,12 @@ func (s *WsMuxTransport) handleSession(session *smux.Session) {
 			}
 			stream, err := session.OpenStream()
 			if err != nil {
-				atomic.AddInt32(&s.sessionCounter, -1)
 				<-counter
 				select {
 				case s.localChannel <- incomingConn:
 				default:
 					incomingConn.conn.Close()
+					atomic.AddInt32(&s.streamCounter, -1)
 				}
 				select {
 				case s.reqNewConnChan <- struct{}{}:
@@ -455,21 +474,25 @@ func (s *WsMuxTransport) handleSession(session *smux.Session) {
 				}
 				return
 			}
-			if err := utils.SendBinaryString(stream, incomingConn.remoteAddr); err != nil {
+			_ = stream.SetWriteDeadline(time.Now().Add(5 * time.Second))
+			err = utils.SendBinaryString(stream, incomingConn.remoteAddr)
+			_ = stream.SetWriteDeadline(time.Time{})
+			if err != nil {
 				stream.Close()
 				<-counter
 				select {
 				case s.localChannel <- incomingConn:
 				default:
 					incomingConn.conn.Close()
+					atomic.AddInt32(&s.streamCounter, -1)
 				}
 				continue
 			}
-			go func() {
-				handlers.TCPConnectionHandler(s.ctx, s.config.ProxyProtocol, incomingConn.conn, stream, s.logger, s.usageMonitor, handlers.LocalPortOf(incomingConn.conn), s.config.Sniffer)
+			go func(lc LocalTCPConn, st *smux.Stream) {
+				handlers.TCPConnectionHandler(s.ctx, s.config.ProxyProtocol, lc.conn, st, s.logger, s.usageMonitor, handlers.LocalPortOf(lc.conn), s.config.Sniffer)
 				atomic.AddInt32(&s.streamCounter, -1)
 				<-counter
-			}()
+			}(incomingConn, stream)
 		}
 	}
 }

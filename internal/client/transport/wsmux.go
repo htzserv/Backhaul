@@ -131,7 +131,13 @@ func (c *WsMuxTransport) channelDialer() {
 			tunnelWSConn, err := network.WebSocketDialer(c.ctx, c.config.RemoteAddr, c.config.EdgeIP, c.config.SNI, c.config.UTLSFingerprint, c.config.TLSFragment, "/channel", c.config.DialTimeOut, c.config.KeepAlive, true, c.config.Token, c.config.Mode, 2, 0, 0)
 			if err != nil {
 				c.logger.Errorf("control channel dialer: %v", err)
-				time.Sleep(c.config.RetryInterval)
+				t := time.NewTimer(c.config.RetryInterval)
+				select {
+				case <-c.ctx.Done():
+					t.Stop()
+					return
+				case <-t.C:
+				}
 				continue
 			}
 			c.setControl(tunnelWSConn)
@@ -175,12 +181,19 @@ func (c *WsMuxTransport) poolMaintainer() {
 			poolConnectionsAvg := (int(atomic.LoadInt32(&poolConnectionsSum)) + 9) / 10
 			atomic.StoreInt32(&poolConnectionsSum, 0)
 
-			if (loadConnections + a) > poolConnectionsAvg*b {
+			maxPoolSize := c.config.ConnPoolSize * 8
+			if maxPoolSize < 128 {
+				maxPoolSize = 128
+			}
+			if (loadConnections+a) > poolConnectionsAvg*b && newPoolSize < maxPoolSize {
 				newPoolSize++
 				go c.tunnelDialer()
 			} else if float64(loadConnections+x) < float64(poolConnectionsAvg)*y && newPoolSize > c.config.ConnPoolSize {
 				newPoolSize--
-				c.controlFlow <- struct{}{}
+				select {
+				case c.controlFlow <- struct{}{}:
+				default:
+				}
 			}
 		}
 	}
@@ -214,7 +227,11 @@ func (c *WsMuxTransport) channelHandler() {
 				if len(msg) == 0 {
 					continue
 				}
-				msgChan <- msg[0]
+				select {
+				case msgChan <- msg[0]:
+				case <-c.ctx.Done():
+					return
+				}
 			}
 		}
 	}()
@@ -250,7 +267,7 @@ func (c *WsMuxTransport) channelHandler() {
 }
 
 func (c *WsMuxTransport) tunnelDialer() {
-	tunnelWSConn, err := network.WebSocketDialer(c.ctx, c.config.RemoteAddr, c.config.EdgeIP, c.config.SNI, c.config.UTLSFingerprint, c.config.TLSFragment, "/tunnel", c.config.DialTimeOut, c.config.KeepAlive, c.config.Nodelay, c.config.Token, c.config.Mode, 2, 2*1024*1024, 2*1024*1024)
+	tunnelWSConn, err := network.WebSocketDialer(c.ctx, c.config.RemoteAddr, c.config.EdgeIP, c.config.SNI, c.config.UTLSFingerprint, c.config.TLSFragment, "/tunnel", c.config.DialTimeOut, c.config.KeepAlive, c.config.Nodelay, c.config.Token, c.config.Mode, 2, 0, 0)
 	if err != nil {
 		c.logger.Debugf("wsmux tunnel dialer: %v", err)
 		return
@@ -268,24 +285,29 @@ func (c *WsMuxTransport) handleSession(tunnelConn *websocket.Conn) {
 		tunnelConn.Close()
 		return
 	}
+	stopClose := context.AfterFunc(c.ctx, func() { _ = session.Close() })
+	defer stopClose()
+	defer session.Close()
 
 	for {
 		select {
 		case <-c.ctx.Done():
-			session.Close()
 			return
 		default:
 			stream, err := session.AcceptStream()
 			if err != nil {
-				session.Close()
 				return
 			}
-			remoteAddr, err := utils.ReceiveBinaryString(stream)
-			if err != nil {
-				stream.Close()
-				continue
-			}
-			go c.localDialer(stream, remoteAddr)
+			go func(st *smux.Stream) {
+				_ = st.SetReadDeadline(time.Now().Add(8 * time.Second))
+				remoteAddr, err := utils.ReceiveBinaryString(st)
+				_ = st.SetReadDeadline(time.Time{})
+				if err != nil {
+					_ = st.Close()
+					return
+				}
+				c.localDialer(st, remoteAddr)
+			}(stream)
 		}
 	}
 }

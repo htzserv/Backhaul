@@ -325,10 +325,20 @@ func (s *StreamServerTransport) channelHandler() {
 			}
 		}
 
+	drainReqStream:
+		for {
+			select {
+			case <-s.reqNewConnChan:
+			default:
+				break drainReqStream
+			}
+		}
+
 		curCC := cc
+		connDone := make(chan struct{})
 		messageChan := make(chan byte, 16)
 		readDone := make(chan error, 1)
-		go func(conn net.Conn) {
+		go func(conn net.Conn, done <-chan struct{}) {
 			for {
 				readTimeout := s.config.Heartbeat*2 + 15*time.Second
 				if readTimeout < 30*time.Second {
@@ -337,21 +347,27 @@ func (s *StreamServerTransport) channelHandler() {
 				_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
 				msg, err := utils.ReceiveBinaryByte(conn)
 				if err != nil {
-					readDone <- err
+					select {
+					case readDone <- err:
+					case <-done:
+					}
 					return
 				}
 				select {
 				case messageChan <- msg:
+				case <-done:
+					return
 				case <-s.ctx.Done():
 					return
 				}
 			}
-		}(curCC)
+		}(curCC, connDone)
 
 		active := true
 		for active {
 			select {
 			case <-s.ctx.Done():
+				close(connDone)
 				_ = curCC.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
 				_ = utils.SendBinaryByte(curCC, utils.SG_Closed)
 				_ = curCC.Close()
@@ -362,11 +378,13 @@ func (s *StreamServerTransport) channelHandler() {
 				}
 				s.logger.Infof("replacing %s control channel hitlessly (active sessions preserved)", s.modeLabel())
 				s.setControl(nextCC)
+				close(connDone)
 				_ = curCC.Close()
 				cc = nextCC
 				s.usageMonitor.SetStatus(fmt.Sprintf("Connected (%s)", s.modeLabel()))
 				active = false
 			case err := <-readDone:
+				close(connDone)
 				if s.ctx.Err() != nil {
 					return
 				}
@@ -376,7 +394,11 @@ func (s *StreamServerTransport) channelHandler() {
 				cc = nil
 				active = false
 			case <-s.reqNewConnChan:
-				if err := utils.SendBinaryByte(curCC, utils.SG_Chan); err != nil {
+				_ = curCC.SetWriteDeadline(time.Now().Add(5 * time.Second))
+				err := utils.SendBinaryByte(curCC, utils.SG_Chan)
+				_ = curCC.SetWriteDeadline(time.Time{})
+				if err != nil {
+					close(connDone)
 					_ = curCC.Close()
 					s.clearControlIf(curCC)
 					cc = nil
@@ -386,7 +408,11 @@ func (s *StreamServerTransport) channelHandler() {
 				hbTimer.Reset(utils.NextJitteredInterval(s.config.Heartbeat, s.config.HeartbeatJitter))
 				lastHBSent = time.Now()
 				s.usageMonitor.RecordHeartbeatSent()
-				if err := utils.SendBinaryByte(curCC, utils.SG_HB); err != nil {
+				_ = curCC.SetWriteDeadline(time.Now().Add(5 * time.Second))
+				err := utils.SendBinaryByte(curCC, utils.SG_HB)
+				_ = curCC.SetWriteDeadline(time.Time{})
+				if err != nil {
+					close(connDone)
 					_ = curCC.Close()
 					s.clearControlIf(curCC)
 					cc = nil
@@ -401,6 +427,7 @@ func (s *StreamServerTransport) channelHandler() {
 					}
 				case utils.SG_Closed:
 					s.logger.Infof("received farewell goodbye from %s client, awaiting reconnect...", s.modeLabel())
+					close(connDone)
 					_ = curCC.Close()
 					s.clearControlIf(curCC)
 					cc = nil
@@ -517,6 +544,10 @@ func (s *StreamServerTransport) localListener(localAddr, remoteAddr string) {
 			default:
 				conn, err := listener.Accept()
 				if err != nil {
+					if s.ctx.Err() != nil {
+						return
+					}
+					time.Sleep(10 * time.Millisecond)
 					continue
 				}
 				select {
@@ -553,15 +584,26 @@ func (s *StreamServerTransport) handleRawLoop() {
 		case localConn := <-s.localChannel:
 		loop:
 			for {
-				if time.Now().UnixMilli()-localConn.timeCreated > 3000 {
+				remaining := 3000 - (time.Now().UnixMilli() - localConn.timeCreated)
+				if remaining <= 0 {
 					_ = localConn.conn.Close()
 					break loop
 				}
+				waitTimer := time.NewTimer(time.Duration(remaining) * time.Millisecond)
 				select {
 				case <-s.ctx.Done():
+					waitTimer.Stop()
+					_ = localConn.conn.Close()
 					return
+				case <-waitTimer.C:
+					_ = localConn.conn.Close()
+					break loop
 				case tunnelConn := <-s.rawChannel:
-					if err := utils.SendBinaryTransportString(tunnelConn, localConn.remoteAddr, utils.SG_TCP); err != nil {
+					waitTimer.Stop()
+					_ = tunnelConn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+					err := utils.SendBinaryTransportString(tunnelConn, localConn.remoteAddr, utils.SG_TCP)
+					_ = tunnelConn.SetWriteDeadline(time.Time{})
+					if err != nil {
 						_ = tunnelConn.Close()
 						continue loop
 					}
@@ -587,12 +629,24 @@ func (s *StreamServerTransport) handleMuxLoop() {
 
 func (s *StreamServerTransport) handleMuxSession(session *smux.Session) {
 	counter := make(chan struct{}, s.config.MuxCon)
-	defer session.Close()
+	defer func() {
+		atomic.AddInt32(&s.sessionCounter, -1)
+		_ = session.Close()
+	}()
 
 	for {
-		counter <- struct{}{}
 		select {
 		case <-s.ctx.Done():
+			return
+		case <-session.CloseChan():
+			return
+		case counter <- struct{}{}:
+		}
+		select {
+		case <-s.ctx.Done():
+			<-counter
+			return
+		case <-session.CloseChan():
 			<-counter
 			return
 		case incomingConn := <-s.localChannel:
@@ -604,35 +658,38 @@ func (s *StreamServerTransport) handleMuxSession(session *smux.Session) {
 			}
 			stream, err := session.OpenStream()
 			if err != nil {
-				atomic.AddInt32(&s.sessionCounter, -1)
 				<-counter
 				select {
 				case s.localChannel <- incomingConn:
 				default:
 					_ = incomingConn.conn.Close()
+					atomic.AddInt32(&s.streamCounter, -1)
 				}
 				select {
 				case s.reqNewConnChan <- struct{}{}:
 				default:
 				}
-				time.Sleep(25 * time.Millisecond)
 				return
 			}
-			if err := utils.SendBinaryString(stream, incomingConn.remoteAddr); err != nil {
+			_ = stream.SetWriteDeadline(time.Now().Add(5 * time.Second))
+			err = utils.SendBinaryString(stream, incomingConn.remoteAddr)
+			_ = stream.SetWriteDeadline(time.Time{})
+			if err != nil {
 				_ = stream.Close()
 				<-counter
 				select {
 				case s.localChannel <- incomingConn:
 				default:
 					_ = incomingConn.conn.Close()
+					atomic.AddInt32(&s.streamCounter, -1)
 				}
 				continue
 			}
-			go func() {
-				handlers.TCPConnectionHandler(s.ctx, s.config.ProxyProtocol, incomingConn.conn, stream, s.logger, s.usageMonitor, handlers.LocalPortOf(incomingConn.conn), s.config.Sniffer)
+			go func(lc LocalTCPConn, st *smux.Stream) {
+				handlers.TCPConnectionHandler(s.ctx, s.config.ProxyProtocol, lc.conn, st, s.logger, s.usageMonitor, handlers.LocalPortOf(lc.conn), s.config.Sniffer)
 				atomic.AddInt32(&s.streamCounter, -1)
 				<-counter
-			}()
+			}(incomingConn, stream)
 		}
 	}
 }

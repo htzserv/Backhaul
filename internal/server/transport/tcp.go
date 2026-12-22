@@ -493,7 +493,11 @@ func (s *TcpTransport) acceptLocalConn(listener net.Listener, remoteAddr string)
 			s.logger.Debugf("waiting for accept incoming connection on %s", listener.Addr().String())
 			conn, err := listener.Accept()
 			if err != nil {
+				if s.ctx.Err() != nil {
+					return
+				}
 				s.logger.Debugf("failed to accept connection on %s: %v", listener.Addr().String(), err)
+				time.Sleep(10 * time.Millisecond)
 				continue
 			}
 
@@ -543,19 +547,28 @@ func (s *TcpTransport) handleLoop() {
 		case localConn := <-s.localChannel:
 		loop:
 			for {
-				if time.Now().UnixMilli()-localConn.timeCreated > 3000 { // 3000ms
+				remaining := 3000 - (time.Now().UnixMilli() - localConn.timeCreated)
+				if remaining <= 0 {
 					s.logger.Debugf("timeouted local connection: %d ms", time.Now().UnixMilli()-localConn.timeCreated)
 					localConn.conn.Close()
 					break loop
 				}
-
+				waitTimer := time.NewTimer(time.Duration(remaining) * time.Millisecond)
 				select {
 				case <-s.ctx.Done():
+					waitTimer.Stop()
+					localConn.conn.Close()
 					return
-
+				case <-waitTimer.C:
+					localConn.conn.Close()
+					break loop
 				case tunnelConn := <-s.tunnelChannel:
+					waitTimer.Stop()
 					// Send the target addr over the connection
-					if err := utils.SendBinaryTransportString(tunnelConn, localConn.remoteAddr, utils.SG_TCP); err != nil {
+					_ = tunnelConn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+					err := utils.SendBinaryTransportString(tunnelConn, localConn.remoteAddr, utils.SG_TCP)
+					_ = tunnelConn.SetWriteDeadline(time.Time{})
+					if err != nil {
 						s.logger.Errorf("%v", err)
 						tunnelConn.Close()
 						continue loop
