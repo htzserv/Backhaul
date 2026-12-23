@@ -491,12 +491,14 @@ func (c *XHTTPClientConn) Close() error {
 		c.closed.Store(true)
 		c.cancel()
 		c.readDeadlineMu.Lock()
+		c.readGen++
 		if c.readTimer != nil {
 			c.readTimer.Stop()
 			c.readTimer = nil
 		}
 		c.readDeadlineMu.Unlock()
 		c.writeDeadlineMu.Lock()
+		c.writeGen++
 		if c.writeTimer != nil {
 			c.writeTimer.Stop()
 			c.writeTimer = nil

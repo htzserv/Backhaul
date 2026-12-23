@@ -102,7 +102,7 @@ type grpcServerStreamConn struct {
 	wBuf         []byte
 	w            http.ResponseWriter
 	flusher      http.Flusher
-	closed       bool
+	closed       atomic.Bool
 	closeOnce    sync.Once
 	closeCh      chan struct{}
 	localAddr    net.Addr
@@ -135,7 +135,7 @@ func (c *grpcServerStreamConn) Write(p []byte) (int, error) {
 	if c.writeTimed.Load() {
 		return 0, os.ErrDeadlineExceeded
 	}
-	if c.closed {
+	if c.closed.Load() {
 		return 0, net.ErrClosed
 	}
 	if err := writeGRPCFrame(c.w, p, &c.wBuf); err != nil {
@@ -161,9 +161,7 @@ func (c *grpcServerStreamConn) Close() error {
 		c.writeTimer = nil
 	}
 	c.deadlineMu.Unlock()
-	c.writeMu.Lock()
-	c.closed = true
-	c.writeMu.Unlock()
+	c.closed.Store(true)
 	c.closeOnce.Do(func() {
 		_ = c.body.Close()
 		close(c.closeCh)
@@ -179,7 +177,6 @@ func (c *grpcServerStreamConn) SetDeadline(t time.Time) error {
 }
 func (c *grpcServerStreamConn) SetReadDeadline(t time.Time) error {
 	c.deadlineMu.Lock()
-	defer c.deadlineMu.Unlock()
 	c.readGen++
 	gen := c.readGen
 	if c.readTimer != nil {
@@ -188,11 +185,13 @@ func (c *grpcServerStreamConn) SetReadDeadline(t time.Time) error {
 	}
 	c.readTimedOut.Store(false)
 	if t.IsZero() {
+		c.deadlineMu.Unlock()
 		return nil
 	}
 	d := time.Until(t)
 	if d <= 0 {
 		c.readTimedOut.Store(true)
+		c.deadlineMu.Unlock()
 		_ = c.body.Close()
 		return nil
 	}
@@ -206,11 +205,11 @@ func (c *grpcServerStreamConn) SetReadDeadline(t time.Time) error {
 		c.deadlineMu.Unlock()
 		_ = c.body.Close()
 	})
+	c.deadlineMu.Unlock()
 	return nil
 }
 func (c *grpcServerStreamConn) SetWriteDeadline(t time.Time) error {
 	c.deadlineMu.Lock()
-	defer c.deadlineMu.Unlock()
 	c.writeGen++
 	gen := c.writeGen
 	if c.writeTimer != nil {
@@ -219,11 +218,13 @@ func (c *grpcServerStreamConn) SetWriteDeadline(t time.Time) error {
 	}
 	c.writeTimed.Store(false)
 	if t.IsZero() {
+		c.deadlineMu.Unlock()
 		return nil
 	}
 	d := time.Until(t)
 	if d <= 0 {
 		c.writeTimed.Store(true)
+		c.deadlineMu.Unlock()
 		_ = c.Close()
 		return nil
 	}
@@ -237,6 +238,7 @@ func (c *grpcServerStreamConn) SetWriteDeadline(t time.Time) error {
 		c.deadlineMu.Unlock()
 		_ = c.Close()
 	})
+	c.deadlineMu.Unlock()
 	return nil
 }
 
